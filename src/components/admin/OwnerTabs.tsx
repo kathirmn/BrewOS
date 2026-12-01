@@ -771,18 +771,33 @@ export function TablesSecurityQrTab({
         </div>
 
         {demoSwitcherHiddenByUrl && (
-          <div className="pt-3 border-t border-[#EAE4D9] flex items-center justify-between gap-3">
-            <p className="text-xs text-[#6E6359]">
-              Top workspace switcher bar is hidden because this tablet opened via direct{' '}
-              <span className="font-mono">?portal=</span> URL.
-            </p>
+          <div className="pt-3 border-t border-[#EAE4D9] flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1 text-xs text-[#6E6359]">
+              <p>
+                <strong className="text-[#1C1613]">Production Staff Bookmarks:</strong>{' '}
+                KDS{' '}
+                <a
+                  href={`${origin}/?portal=order`}
+                  className="font-mono text-[#9A4D1A] underline"
+                >
+                  /?portal=order
+                </a>{' '}
+                · Admin POS{' '}
+                <a
+                  href={`${origin}/?portal=admin`}
+                  className="font-mono text-[#9A4D1A] underline"
+                >
+                  /?portal=admin
+                </a>
+              </p>
+            </div>
             <button
               type="button"
               onClick={onUnlockDemoSwitcher}
               className="min-h-[38px] px-3 rounded-xl border border-[#D8D0C3] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5 whitespace-nowrap"
             >
               <Unlock className="w-3.5 h-3.5" />
-              <span>Unlock Switcher</span>
+              <span>Show Portal Switcher</span>
             </button>
           </div>
         )}

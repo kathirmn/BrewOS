@@ -1,0 +1,10 @@
+{
+  "name": "BrewOS — Cafe & Kitchen OS",
+  "short_name": "BrewOS",
+  "description": "Mobile QR Ordering, Kitchen Display System, and Billing POS.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F5F0",
+  "theme_color": "#1C1613",
+  "orientation": "any"
+}
