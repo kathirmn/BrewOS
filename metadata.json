@@ -1,0 +1,8 @@
+{
+  "name": "BrewOS",
+  "description": "Commercial mobile-and-tablet-first Cafe & Kitchen Management Web Application with Customer QR Ordering, Dark-Mode KDS, Admin Billing POS, and quota-safe Firestore sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

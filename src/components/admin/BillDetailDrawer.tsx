@@ -1,0 +1,661 @@
+import React, { useMemo, useState } from 'react';
+import {
+  ArrowRightLeft,
+  Ban,
+  Bluetooth,
+  CheckCircle2,
+  GitMerge,
+  MessageCircle,
+  Printer,
+  X,
+} from 'lucide-react';
+import {
+  AdminRole,
+  Bill,
+  CafeDoc,
+  DiscountType,
+  PaymentMethod,
+} from '../../types/brewos';
+import {
+  mergeBillsAtomic,
+  settleBillAtomic,
+  transferBillTableAtomic,
+  updateBillDiscount,
+  voidBillItemAtomic,
+} from '../../services/db';
+import {
+  buildRawBTIntentUrl,
+  buildWhatsAppBillUrl,
+  computeBillTotals,
+  formatINR,
+} from '../../utils/billing';
+import { DietaryMark } from '../shared/DietaryMark';
+import { ThermalReceiptModal } from '../shared/ThermalReceiptModal';
+
+interface BillDetailDrawerProps {
+  bill: Bill;
+  siblingTableBills: Bill[];
+  cafe: CafeDoc;
+  role: AdminRole;
+  onClose: () => void;
+}
+
+export function BillDetailDrawer({
+  bill,
+  siblingTableBills,
+  cafe,
+  role,
+  onClose,
+}: BillDetailDrawerProps) {
+  const [discountType, setDiscountType] = useState<DiscountType>(bill.discount_type);
+  const [discountValue, setDiscountValue] = useState<number>(bill.discount_value);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(
+    bill.payment_method || 'UPI'
+  );
+  const [busy, setBusy] = useState(false);
+
+  // Merge Bills Modal
+  const [showMerge, setShowMerge] = useState(false);
+  const [mergeSelectedIds, setMergeSelectedIds] = useState<string[]>([]);
+
+  // Transfer Table Modal
+  const [showTransfer, setShowTransfer] = useState(false);
+  const [transferTarget, setTransferTarget] = useState(bill.table_id);
+
+  // Void Item Modal
+  const [voidTargetUid, setVoidTargetUid] = useState<string | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+
+  // Thermal Receipt Modal
+  const [showReceipt, setShowReceipt] = useState(false);
+
+  const isCashier = role === 'CASHIER';
+
+  // Clamp Cashier discount strictly to max 10%
+  const sanitizedDiscountValue = useMemo(() => {
+    if (discountType === 'NONE') return 0;
+    if (discountType === 'PERCENT') {
+      const cap = isCashier ? 10 : 100;
+      return Math.min(cap, Math.max(0, discountValue));
+    }
+    // For FLAT, if cashier, cap flat discount at 10% of subtotal
+    const rawSubtotal = bill.items
+      .filter((i) => !i.voided)
+      .reduce((s, i) => s + i.unit_price * i.quantity, 0);
+    const maxFlat = isCashier ? Math.floor(rawSubtotal * 0.1) : rawSubtotal;
+    return Math.min(maxFlat, Math.max(0, discountValue));
+  }, [bill.items, discountType, discountValue, isCashier]);
+
+  const previewTotals = useMemo(
+    () => computeBillTotals(bill.items, discountType, sanitizedDiscountValue),
+    [bill.items, discountType, sanitizedDiscountValue]
+  );
+
+  const previewBill: Bill = useMemo(
+    () => ({
+      ...bill,
+      discount_type: discountType,
+      discount_value: sanitizedDiscountValue,
+      ...previewTotals,
+      payment_method: paymentMethod,
+    }),
+    [bill, discountType, sanitizedDiscountValue, previewTotals, paymentMethod]
+  );
+
+  // Group items by KOT batch
+  const itemsByKot = useMemo(() => {
+    const map = new Map<string, typeof bill.items>();
+    for (const item of bill.items) {
+      const list = map.get(item.kot_id) || [];
+      list.push(item);
+      map.set(item.kot_id, list);
+    }
+    return Array.from(map.entries());
+  }, [bill.items]);
+
+  const handleSaveDiscount = async () => {
+    setBusy(true);
+    try {
+      await updateBillDiscount(bill, discountType, sanitizedDiscountValue);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSettle = async () => {
+    setBusy(true);
+    try {
+      await settleBillAtomic(bill, paymentMethod, discountType, sanitizedDiscountValue);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMergeConfirm = async () => {
+    const selected = siblingTableBills.filter((b) =>
+      mergeSelectedIds.includes(b.bill_id)
+    );
+    if (selected.length === 0) return;
+    setBusy(true);
+    try {
+      await mergeBillsAtomic(bill, selected);
+      setShowMerge(false);
+      setMergeSelectedIds([]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTransferConfirm = async () => {
+    if (!transferTarget || transferTarget === bill.table_id) {
+      setShowTransfer(false);
+      return;
+    }
+    setBusy(true);
+    try {
+      await transferBillTableAtomic(bill, transferTarget);
+      setShowTransfer(false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVoidConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!voidTargetUid || voidReason.trim().length < 3) return;
+    setBusy(true);
+    try {
+      await voidBillItemAtomic(bill, voidTargetUid, voidReason.trim(), role);
+      setVoidTargetUid(null);
+      setVoidReason('');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const otherBillsOnSameTable = siblingTableBills.filter(
+    (b) => b.bill_id !== bill.bill_id
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/50"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Bill Details ${bill.bill_id}`}
+    >
+      <div className="w-full max-w-xl bg-white h-full flex flex-col border-l border-[#E7E2D8] shadow-2xl overflow-hidden">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-[#EAE4D9] flex items-start justify-between gap-3 bg-[#FAF8F4]">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-display text-xl font-bold text-[#1C1613]">
+                {bill.table_id}
+              </span>
+              <span className="text-xs text-[#6E6359] font-mono">
+                · {bill.bill_id}
+              </span>
+              <span className="text-xs text-[#9A4D1A] font-medium">
+                · {bill.source === 'QR' ? 'QR Order' : bill.source === 'ORDER_PORTAL' ? 'Staff KDS' : 'Counter POS'}
+              </span>
+            </div>
+            <p className="text-sm font-medium text-[#1C1613] mt-0.5">
+              {bill.customer_name}
+              {bill.customer_phone && (
+                <span className="text-xs text-[#6E6359] font-mono ml-2">
+                  {bill.customer_phone}
+                </span>
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close bill drawer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[#EAE4D9] text-[#6E6359]"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Table Operations Bar */}
+        <div className="px-5 py-2.5 border-b border-[#EAE4D9] bg-white flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setTransferTarget(bill.table_id);
+              setShowTransfer(true);
+            }}
+            className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5 text-[#9A4D1A]" />
+            <span>Transfer Table</span>
+          </button>
+
+          {otherBillsOnSameTable.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowMerge(true)}
+              className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+            >
+              <GitMerge className="w-3.5 h-3.5 text-[#9A4D1A]" />
+              <span>Merge Bills ({otherBillsOnSameTable.length} other)</span>
+            </button>
+          )}
+        </div>
+
+        {/* Scrollable Body */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+          {/* Items Grouped by KOT Batch */}
+          <div className="space-y-4">
+            {itemsByKot.map(([kotId, kotItems]) => (
+              <div
+                key={kotId}
+                className="rounded-xl border border-[#E7E2D8] overflow-hidden"
+              >
+                <div className="px-3.5 py-2 bg-[#F7F5F0] border-b border-[#EAE4D9] flex items-center justify-between text-xs">
+                  <span className="font-mono font-semibold text-[#1C1613]">
+                    Batch {kotId}
+                  </span>
+                  <span className="text-[#6E6359]">
+                    {kotItems[0]?.station === 'BARISTA' ? 'Beverage Bar' : 'Kitchen'}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-[#F0EBE2] bg-white">
+                  {kotItems.map((item) => (
+                    <div
+                      key={item.uid}
+                      className={`px-3.5 py-3 flex items-start justify-between gap-3 ${
+                        item.voided ? 'bg-rose-50/50 opacity-70' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <DietaryMark dietary={item.dietary} />
+                          <p
+                            className={`text-sm font-semibold ${
+                              item.voided
+                                ? 'line-through text-[#6E6359]'
+                                : 'text-[#1C1613]'
+                            }`}
+                          >
+                            <span className="font-mono tabular-nums mr-1.5">
+                              {item.quantity}×
+                            </span>
+                            {item.name}
+                          </p>
+                        </div>
+                        {item.modifiers.length > 0 && (
+                          <p className="text-xs text-[#6E6359] mt-0.5">
+                            {item.modifiers.map((m) => m.optionLabel).join(' · ')}
+                          </p>
+                        )}
+                        {item.note && (
+                          <p className="text-xs italic text-[#9A4D1A] mt-0.5">
+                            Note: {item.note}
+                          </p>
+                        )}
+                        {item.voided && (
+                          <p className="text-[11px] font-semibold text-[#B91C1C] mt-1">
+                            Voided · Reason: {item.void_reason}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`font-mono text-sm font-semibold tabular-nums ${
+                            item.voided ? 'line-through text-[#8C8277]' : 'text-[#1C1613]'
+                          }`}
+                        >
+                          {formatINR(item.unit_price * item.quantity)}
+                        </span>
+                        {!item.voided && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVoidTargetUid(item.uid);
+                              setVoidReason('');
+                            }}
+                            title="Void item (logged to Audit)"
+                            className="min-h-[36px] min-w-[36px] rounded-lg border border-rose-200 text-[#B91C1C] hover:bg-rose-50 flex items-center justify-center"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Discount Controls */}
+          <div className="rounded-xl border border-[#E7E2D8] bg-[#FAF8F4] p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h4 className="text-sm font-bold text-[#1C1613]">Discount</h4>
+              <span className="text-xs text-[#6E6359]">
+                {isCashier ? 'Cashier limit: up to 10%' : 'Owner: unlimited'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  ['NONE', 'No Discount'],
+                  ['PERCENT', 'Percent (%)'],
+                  ['FLAT', 'Flat (₹)'],
+                ] as const
+              ).map(([type, label]) => (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => {
+                    setDiscountType(type);
+                    if (type === 'NONE') setDiscountValue(0);
+                  }}
+                  className={`min-h-[40px] rounded-xl text-xs font-semibold border transition-colors ${
+                    discountType === type
+                      ? 'bg-[#1C1613] border-[#1C1613] text-white'
+                      : 'bg-white border-[#E2DACD] text-[#1C1613]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {discountType !== 'NONE' && (
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={discountType === 'PERCENT' ? (isCashier ? 10 : 100) : undefined}
+                  value={discountValue}
+                  onChange={(e) => setDiscountValue(Number(e.target.value) || 0)}
+                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-sm text-[#1C1613] tabular-nums"
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleSaveDiscount}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#9A4D1A] text-white text-xs font-semibold"
+                >
+                  Apply
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Payment Method & Tax Totals */}
+          <div className="rounded-xl border border-[#E7E2D8] bg-white p-4 space-y-4">
+            <div className="space-y-2">
+              <h4 className="text-sm font-bold text-[#1C1613]">Payment Mode</h4>
+              <div className="grid grid-cols-3 gap-2">
+                {(['UPI', 'CASH', 'CARD'] as PaymentMethod[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setPaymentMethod(mode)}
+                    className={`min-h-[44px] rounded-xl text-xs font-bold border transition-colors ${
+                      paymentMethod === mode
+                        ? 'bg-[#9A4D1A] border-[#9A4D1A] text-white'
+                        : 'bg-[#FBF9F5] border-[#E2DACD] text-[#1C1613]'
+                    }`}
+                  >
+                    {mode}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-[#EAE4D9] space-y-1.5 text-xs text-[#6E6359]">
+              <div className="flex justify-between">
+                <span>Subtotal</span>
+                <span className="font-mono tabular-nums text-[#1C1613]">
+                  {formatINR(previewTotals.subtotal)}
+                </span>
+              </div>
+              {previewTotals.discount_amount > 0 && (
+                <div className="flex justify-between text-[#15803D] font-medium">
+                  <span>Discount</span>
+                  <span className="font-mono tabular-nums">
+                    -{formatINR(previewTotals.discount_amount)}
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <span>CGST (2.5%)</span>
+                <span className="font-mono tabular-nums">
+                  {formatINR(previewTotals.cgst_amount)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>SGST (2.5%)</span>
+                <span className="font-mono tabular-nums">
+                  {formatINR(previewTotals.sgst_amount)}
+                </span>
+              </div>
+              <div className="flex justify-between text-lg font-bold text-[#1C1613] pt-2 border-t border-[#EAE4D9]">
+                <span>Grand Total</span>
+                <span className="font-mono tabular-nums">
+                  {formatINR(previewTotals.total)}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Sticky Settlement & Print Footer */}
+        <div className="p-4 border-t border-[#EAE4D9] bg-[#FAF8F4] space-y-2.5">
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => setShowReceipt(true)}
+              className="min-h-[44px] px-2 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Print</span>
+            </button>
+
+            <a
+              href={buildRawBTIntentUrl(previewBill, cafe.settings)}
+              className="min-h-[44px] px-2 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
+            >
+              <Bluetooth className="w-3.5 h-3.5 text-[#9A4D1A]" />
+              <span>RawBT</span>
+            </a>
+
+            <a
+              href={buildWhatsAppBillUrl(previewBill, cafe.settings)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[44px] px-2 rounded-xl border border-[#15803D] bg-white hover:bg-emerald-50 text-xs font-semibold text-[#15803D] flex items-center justify-center gap-1.5"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>WhatsApp</span>
+            </a>
+          </div>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleSettle}
+            className="w-full min-h-[50px] px-5 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white font-bold text-sm flex items-center justify-between transition-transform active:scale-[0.99]"
+          >
+            <span className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{busy ? 'Settling Bill...' : `Mark as Paid (${paymentMethod}) & Archive`}</span>
+            </span>
+            <span className="font-mono tabular-nums">
+              {formatINR(previewTotals.total)}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Merge Bills Sub-Modal */}
+      {showMerge && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
+            <h4 className="text-base font-bold text-[#1C1613]">
+              Merge Bills on {bill.table_id}
+            </h4>
+            <p className="text-xs text-[#6E6359]">
+              Select other open bills on {bill.table_id} to combine into{' '}
+              <span className="font-mono font-semibold text-[#1C1613]">{bill.bill_id}</span>.
+            </p>
+            <div className="space-y-2">
+              {otherBillsOnSameTable.map((ob) => {
+                const checked = mergeSelectedIds.includes(ob.bill_id);
+                return (
+                  <button
+                    key={ob.bill_id}
+                    type="button"
+                    onClick={() =>
+                      setMergeSelectedIds((prev) =>
+                        checked
+                          ? prev.filter((id) => id !== ob.bill_id)
+                          : [...prev, ob.bill_id]
+                      )
+                    }
+                    className={`w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between text-left ${
+                      checked
+                        ? 'bg-[#FAF3EC] border-[#9A4D1A]'
+                        : 'bg-[#FBF9F5] border-[#E7E2D8]'
+                    }`}
+                  >
+                    <div>
+                      <p className="text-sm font-semibold text-[#1C1613]">
+                        {ob.customer_name}
+                      </p>
+                      <p className="text-xs text-[#6E6359] font-mono">{ob.bill_id}</p>
+                    </div>
+                    <span className="font-mono text-sm font-bold tabular-nums">
+                      {formatINR(ob.total)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setShowMerge(false)}
+                className="min-h-[44px] rounded-xl border border-[#D8D0C3] text-sm font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={mergeSelectedIds.length === 0 || busy}
+                onClick={handleMergeConfirm}
+                className="min-h-[44px] rounded-xl bg-[#1C1613] disabled:opacity-40 text-white text-sm font-semibold"
+              >
+                Merge Selected
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Transfer Table Sub-Modal */}
+      {showTransfer && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
+            <h4 className="text-base font-bold text-[#1C1613]">Transfer Table</h4>
+            <p className="text-xs text-[#6E6359]">
+              Moves this bill and updates all active kitchen &amp; bar KOT tickets atomically.
+            </p>
+            <div className="grid grid-cols-4 gap-2">
+              {[...cafe.tables.map((t) => t.id), 'Takeaway'].map((tId) => (
+                <button
+                  key={tId}
+                  type="button"
+                  onClick={() => setTransferTarget(tId)}
+                  className={`min-h-[44px] rounded-xl border text-xs font-bold ${
+                    transferTarget === tId
+                      ? 'bg-[#9A4D1A] border-[#9A4D1A] text-white'
+                      : 'bg-[#FBF9F5] border-[#E2DACD] text-[#1C1613]'
+                  }`}
+                >
+                  {tId}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setShowTransfer(false)}
+                className="min-h-[44px] rounded-xl border border-[#D8D0C3] text-sm font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleTransferConfirm}
+                className="min-h-[44px] rounded-xl bg-[#1C1613] text-white text-sm font-semibold"
+              >
+                Confirm Transfer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Void Item Mandatory Reason Sub-Modal */}
+      {voidTargetUid && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleVoidConfirm}
+            className="w-full max-w-md bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4"
+          >
+            <div>
+              <h4 className="text-base font-bold text-[#B91C1C]">Void Line Item</h4>
+              <p className="text-xs text-[#6E6359] mt-0.5">
+                Every void is permanently recorded in the Owner Audit Log.
+              </p>
+            </div>
+            <input
+              type="text"
+              required
+              minLength={3}
+              value={voidReason}
+              onChange={(e) => setVoidReason(e.target.value)}
+              placeholder="Enter mandatory void reason (e.g., Wrong entry, guest cancelled)..."
+              className="w-full min-h-[46px] px-3.5 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-sm outline-none focus:border-[#B91C1C]"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setVoidTargetUid(null)}
+                className="min-h-[44px] rounded-xl border border-[#D8D0C3] text-sm font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={voidReason.trim().length < 3 || busy}
+                className="min-h-[44px] rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-40 text-white text-sm font-semibold"
+              >
+                Confirm Void
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showReceipt && (
+        <ThermalReceiptModal
+          bill={previewBill}
+          settings={cafe.settings}
+          onClose={() => setShowReceipt(false)}
+        />
+      )}
+    </div>
+  );
+}
