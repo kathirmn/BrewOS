@@ -1,11 +1,66 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { Flame, LayoutDashboard, Smartphone } from 'lucide-react';
 import { PortalDataProvider } from './context/PortalDataProvider';
-import { CustomerPortal } from './components/customer/CustomerPortal';
-import { OrderPortal } from './components/order/OrderPortal';
-import { AdminPortal } from './components/admin/AdminPortal';
 import { ErrorBoundary, OfflineBanner } from './components/shared/ErrorBoundary';
 import { PortalType } from './types/brewos';
+
+// Portal-level code splitting: Customer phones never download Admin or KDS bundles
+const CustomerPortal = lazy(() =>
+  import('./components/customer/CustomerPortal').then((m) => ({
+    default: m.CustomerPortal,
+  }))
+);
+
+const OrderPortal = lazy(() =>
+  import('./components/order/OrderPortal').then((m) => ({
+    default: m.OrderPortal,
+  }))
+);
+
+const AdminPortal = lazy(() =>
+  import('./components/admin/AdminPortal').then((m) => ({
+    default: m.AdminPortal,
+  }))
+);
+
+function PortalLoadingFallback({ portal }: { portal: PortalType }) {
+  const isDark = portal === 'order';
+  const label =
+    portal === 'order'
+      ? 'Loading Kitchen Display...'
+      : portal === 'admin'
+      ? 'Loading Counter POS...'
+      : 'Loading Menu...';
+
+  return (
+    <div
+      className={`min-h-screen flex items-center justify-center p-6 ${
+        isDark ? 'bg-[#0E1013] text-[#F4F5F7]' : 'bg-[#F7F5F0] text-[#1C1613]'
+      }`}
+    >
+      <div className="flex flex-col items-center gap-3 text-center">
+        <span className="font-display text-2xl font-bold tracking-tight">
+          BrewOS
+        </span>
+        <div
+          className={`w-6 h-6 rounded-full border-2 animate-spin ${
+            isDark
+              ? 'border-[#272B33] border-t-[#EA580C]'
+              : 'border-[#E7E2D8] border-t-[#9A4D1A]'
+          }`}
+          aria-hidden="true"
+        />
+        <p
+          className={`text-xs font-medium ${
+            isDark ? 'text-[#9DA3AE]' : 'text-[#6E6359]'
+          }`}
+        >
+          {label}
+        </p>
+      </div>
+    </div>
+  );
+}
 
 function parseUrlParams(): {
   portal: PortalType;
@@ -119,22 +174,24 @@ export default function App() {
             </div>
           )}
 
-          {/* Active Portal View */}
+          {/* Active Portal View (Lazy-Loaded Per Portal) */}
           <div className="flex-1">
-            {portal === 'customer' && (
-              <CustomerPortal
-                tableId={tableId}
-                tableLockedByQr={tableLockedByQr}
-                onChangeTable={setTableId}
-              />
-            )}
-            {portal === 'order' && <OrderPortal />}
-            {portal === 'admin' && (
-              <AdminPortal
-                demoSwitcherHiddenByUrl={!switcherUnlocked}
-                onUnlockDemoSwitcher={() => setSwitcherUnlocked(true)}
-              />
-            )}
+            <Suspense fallback={<PortalLoadingFallback portal={portal} />}>
+              {portal === 'customer' && (
+                <CustomerPortal
+                  tableId={tableId}
+                  tableLockedByQr={tableLockedByQr}
+                  onChangeTable={setTableId}
+                />
+              )}
+              {portal === 'order' && <OrderPortal />}
+              {portal === 'admin' && (
+                <AdminPortal
+                  demoSwitcherHiddenByUrl={!switcherUnlocked}
+                  onUnlockDemoSwitcher={() => setSwitcherUnlocked(true)}
+                />
+              )}
+            </Suspense>
           </div>
         </div>
       </PortalDataProvider>

@@ -12,6 +12,8 @@ import { DietaryMark, DishThumbnail } from './DietaryMark';
 
 interface ItemCustomizerSheetProps {
   item: MenuItem;
+  effectiveBasePrice?: number;
+  promoLabel?: string;
   dark?: boolean;
   onClose: () => void;
   onConfirm: (cartItem: CartItem) => void;
@@ -19,6 +21,8 @@ interface ItemCustomizerSheetProps {
 
 export function ItemCustomizerSheet({
   item,
+  effectiveBasePrice,
+  promoLabel,
   dark = false,
   onClose,
   onConfirm,
@@ -55,34 +59,40 @@ export function ItemCustomizerSheet({
     });
   };
 
-  const { selectedModifiers, unitPrice, effectiveDietary } = useMemo(() => {
-    const mods: SelectedModifier[] = [];
-    let deltaSum = 0;
-    let dietary: DietaryTag = item.dietary;
+  const resolvedBasePrice =
+    effectiveBasePrice !== undefined ? effectiveBasePrice : item.price;
+  const isPromoDiscounted = resolvedBasePrice < item.price;
 
-    for (const group of item.modifierGroups) {
-      const pickedIds = selectedByGroup[group.id] || [];
-      for (const opt of group.options) {
-        if (pickedIds.includes(opt.id)) {
-          mods.push({
-            groupName: group.name,
-            optionLabel: opt.label,
-            priceDelta: opt.priceDelta,
-          });
-          deltaSum += opt.priceDelta;
-          if (opt.dietaryOverride) {
-            dietary = opt.dietaryOverride;
+  const { selectedModifiers, unitPrice, originalUnitPrice, effectiveDietary } =
+    useMemo(() => {
+      const mods: SelectedModifier[] = [];
+      let deltaSum = 0;
+      let dietary: DietaryTag = item.dietary;
+
+      for (const group of item.modifierGroups) {
+        const pickedIds = selectedByGroup[group.id] || [];
+        for (const opt of group.options) {
+          if (pickedIds.includes(opt.id)) {
+            mods.push({
+              groupName: group.name,
+              optionLabel: opt.label,
+              priceDelta: opt.priceDelta,
+            });
+            deltaSum += opt.priceDelta;
+            if (opt.dietaryOverride) {
+              dietary = opt.dietaryOverride;
+            }
           }
         }
       }
-    }
 
-    return {
-      selectedModifiers: mods,
-      unitPrice: item.price + deltaSum,
-      effectiveDietary: dietary,
-    };
-  }, [item, selectedByGroup]);
+      return {
+        selectedModifiers: mods,
+        unitPrice: resolvedBasePrice + deltaSum,
+        originalUnitPrice: item.price + deltaSum,
+        effectiveDietary: dietary,
+      };
+    }, [item, resolvedBasePrice, selectedByGroup]);
 
   const handleAdd = () => {
     const modSignature = selectedModifiers
@@ -90,7 +100,7 @@ export function ItemCustomizerSheet({
       .sort()
       .join('|');
     const cleanNote = note.trim();
-    const cartKey = `${item.id}__${modSignature}__${cleanNote}`;
+    const cartKey = `${item.id}__${modSignature}__${cleanNote}__${unitPrice}`;
 
     onConfirm({
       cartKey,
@@ -98,6 +108,9 @@ export function ItemCustomizerSheet({
       quantity,
       modifiers: selectedModifiers,
       unitPrice,
+      ...(isPromoDiscounted
+        ? { originalUnitPrice, promoLabel: promoLabel || 'Happy Hour' }
+        : {}),
       effectiveDietary,
       note: cleanNote,
     });
@@ -140,6 +153,17 @@ export function ItemCustomizerSheet({
               </span>
             </div>
             <h3 className="text-lg font-bold leading-tight truncate">{item.name}</h3>
+            {isPromoDiscounted && (
+              <p className="text-xs font-semibold text-[#9A4D1A] dark:text-amber-400 mt-0.5">
+                {promoLabel || 'Happy Hour'} ·{' '}
+                <span className="line-through opacity-70 font-mono tabular-nums">
+                  {formatINR(item.price)}
+                </span>{' '}
+                <span className="font-mono font-bold tabular-nums">
+                  {formatINR(resolvedBasePrice)}
+                </span>
+              </p>
+            )}
             <p className={`text-xs mt-0.5 line-clamp-2 ${mutedText}`}>
               {item.description}
             </p>

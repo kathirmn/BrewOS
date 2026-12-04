@@ -4,6 +4,7 @@ import {
   ChefHat,
   Coffee,
   Minus,
+  Package,
   PackageX,
   Plus,
   RotateCcw,
@@ -21,13 +22,23 @@ import {
   toggleMenuItemStock,
   updateKotStatus,
 } from '../../services/db';
-import { Bill, CartItem, KOT, MenuItem, Station } from '../../types/brewos';
+import { Bill, CartItem, KOT, MenuItem, OrderType, Station } from '../../types/brewos';
 import {
   playOrderChime,
   unlockOrderAudio,
   useScreenWakeLock,
 } from '../../utils/audioAndWakeLock';
-import { formatAgingTimer, formatINR, roundMoney } from '../../utils/billing';
+import {
+  calculateParcelCharge,
+  formatAgingTimer,
+  formatINR,
+  isTakeawayOrder,
+  roundMoney,
+} from '../../utils/billing';
+import {
+  getEffectiveItemPricing,
+  getResolvedCategories,
+} from '../../utils/menuSchedule';
 import { DietaryMark } from '../shared/DietaryMark';
 import { ItemCustomizerSheet } from '../shared/ItemCustomizerSheet';
 
@@ -36,6 +47,8 @@ const RECALL_STORAGE_KEY = 'brewos_kds_recall_v1';
 interface RecalledKotMeta {
   kot_id: string;
   table_id: string;
+  token_number?: string | null;
+  order_type?: OrderType;
   customer_name: string;
   station: Station;
   itemCount: number;
@@ -71,9 +84,11 @@ export function OrderPortal() {
   const [stockSearch, setStockSearch] = useState('');
   const [stockCategory, setStockCategory] = useState('ALL');
 
-  // Assisted Table Ordering Drawer
+  // Assisted Table & Takeaway Ordering Drawer
   const [showAssistedDrawer, setShowAssistedDrawer] = useState(false);
+  const [assistOrderType, setAssistOrderType] = useState<OrderType>('DINE_IN');
   const [assistTableId, setAssistTableId] = useState('T1');
+  const [assistWaiveParcel, setAssistWaiveParcel] = useState(false);
   const [tableOpenBills, setTableOpenBills] = useState<Bill[]>([]);
   const [loadingTableBills, setLoadingTableBills] = useState(false);
   const [targetBillId, setTargetBillId] = useState<string>('NEW');
@@ -108,10 +123,16 @@ export function OrderPortal() {
   };
 
   const handleMarkFinished = async (kot: KOT) => {
-    await updateKotStatus(kot.kot_id, 'FINISHED');
+    await updateKotStatus(kot.kot_id, 'FINISHED', {
+      station: kot.station,
+      created_at: kot.created_at,
+      status: kot.status,
+    });
     const entry: RecalledKotMeta = {
       kot_id: kot.kot_id,
       table_id: kot.table_id,
+      token_number: kot.token_number ?? null,
+      order_type: kot.order_type,
       customer_name: kot.customer_name,
       station: kot.station,
       itemCount: kot.items.reduce((s, i) => s + i.quantity, 0),
@@ -134,7 +155,7 @@ export function OrderPortal() {
     setShowRecallModal(false);
   };
 
-  // On-demand fetch of open bills whenever staff picks a table in Assisted Ordering
+  // On-demand fetch of open bills whenever staff picks a table or Takeaway in Assisted Ordering
   const loadTableBills = async (tId: string) => {
     setAssistTableId(tId);
     setTargetBillId('NEW');
@@ -148,6 +169,8 @@ export function OrderPortal() {
   };
 
   const openAssistedDrawer = () => {
+    setAssistOrderType('DINE_IN');
+    setAssistWaiveParcel(false);
     setShowAssistedDrawer(true);
     const defaultTable = cafe?.tables[0]?.id || 'T1';
     void loadTableBills(defaultTable);
@@ -165,17 +188,31 @@ export function OrderPortal() {
     });
   };
 
+  const resolvedCategories = useMemo(
+    () => getResolvedCategories(cafe),
+    [cafe]
+  );
+
+  const categoryMap = useMemo(
+    () => new Map(resolvedCategories.map((c) => [c.name, c])),
+    [resolvedCategories]
+  );
+
   const quickAddAssist = (item: MenuItem) => {
+    const pricing = getEffectiveItemPricing(item, categoryMap, new Date());
     if (item.modifierGroups.length > 0) {
       setAssistCustomItem(item);
       return;
     }
     addAssistCartItem({
-      cartKey: `${item.id}____`,
+      cartKey: `${item.id}____${pricing.effectivePrice}`,
       menuItem: item,
       quantity: 1,
       modifiers: [],
-      unitPrice: item.price,
+      unitPrice: pricing.effectivePrice,
+      ...(pricing.isDiscounted
+        ? { originalUnitPrice: pricing.originalPrice, promoLabel: pricing.promoLabel }
+        : {}),
       effectiveDietary: item.dietary,
       note: '',
     });
@@ -192,21 +229,27 @@ export function OrderPortal() {
   };
 
   const handleSubmitAssistedOrder = async () => {
-    if (assistCart.length === 0) return;
+    if (assistCart.length === 0 || !cafe) return;
     setSubmittingAssist(true);
     try {
       const isAddon = targetBillId !== 'NEW';
       await placeOrderAtomic({
-        tableId: assistTableId,
-        customerName: assistName.trim() || 'Walk-in Guest',
+        tableId: assistOrderType === 'TAKEAWAY' ? 'Takeaway' : assistTableId,
+        customerName:
+          assistName.trim() ||
+          (assistOrderType === 'TAKEAWAY' ? '' : 'Walk-in Guest'),
         customerPhone: assistPhone.replace(/\D/g, ''),
         source: 'ORDER_PORTAL',
         cartItems: assistCart,
         existingBillId: isAddon ? targetBillId : null,
+        orderType: assistOrderType,
+        parcelChargeWaived: assistWaiveParcel,
+        cafeSettings: cafe.settings,
       });
       setAssistCart([]);
       setAssistName('');
       setAssistPhone('');
+      setAssistWaiveParcel(false);
       setShowAssistedDrawer(false);
     } finally {
       setSubmittingAssist(false);
@@ -227,10 +270,10 @@ export function OrderPortal() {
     [openKots]
   );
 
-  const allCategories = useMemo(() => {
-    if (!cafe) return [];
-    return Array.from(new Set(cafe.menuItems.map((m) => m.category)));
-  }, [cafe]);
+  const allCategories = useMemo(
+    () => resolvedCategories.map((c) => c.name),
+    [resolvedCategories]
+  );
 
   const stockFilteredItems = useMemo(() => {
     if (!cafe) return [];
@@ -263,12 +306,39 @@ export function OrderPortal() {
     });
   }, [cafe, assistSearch, assistCategory]);
 
-  const assistTotal = useMemo(
+  const assistSelectedExistingBill = useMemo(
     () =>
-      roundMoney(
-        assistCart.reduce((sum, c) => sum + c.unitPrice * c.quantity, 0) * 1.05
-      ),
+      targetBillId !== 'NEW'
+        ? tableOpenBills.find((b) => b.bill_id === targetBillId) || null
+        : null,
+    [tableOpenBills, targetBillId]
+  );
+
+  const assistItemsSubtotal = useMemo(
+    () =>
+      roundMoney(assistCart.reduce((sum, c) => sum + c.unitPrice * c.quantity, 0)),
     [assistCart]
+  );
+
+  const assistParcelCharge = useMemo(() => {
+    if (assistOrderType !== 'TAKEAWAY' || !cafe) return 0;
+    const isWaived = assistSelectedExistingBill
+      ? Boolean(assistSelectedExistingBill.parcel_charge_waived)
+      : assistWaiveParcel;
+    if (assistSelectedExistingBill && cafe.settings.parcelChargeMode === 'FLAT') {
+      return 0;
+    }
+    return calculateParcelCharge(
+      assistCart.map((c) => ({ quantity: c.quantity })),
+      'TAKEAWAY',
+      cafe.settings,
+      isWaived
+    );
+  }, [assistOrderType, cafe, assistCart, assistWaiveParcel, assistSelectedExistingBill]);
+
+  const assistTotal = useMemo(
+    () => roundMoney((assistItemsSubtotal + assistParcelCharge) * 1.05),
+    [assistItemsSubtotal, assistParcelCharge]
   );
 
   return (
@@ -418,15 +488,22 @@ export function OrderPortal() {
                   <div className="px-4 py-3.5 bg-[#1E2229] border-b border-[#2B3038] space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <div className="flex items-baseline gap-2.5">
-                          <span className="font-display text-2xl font-bold text-white tracking-tight">
-                            {kot.table_id}
-                          </span>
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          {isTakeawayOrder(kot) ? (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#7C3AED] text-white font-mono text-sm font-bold tracking-wide shadow-xs">
+                              <Package className="w-3.5 h-3.5" />
+                              <span>PARCEL {kot.token_number || ''}</span>
+                            </span>
+                          ) : (
+                            <span className="font-display text-2xl font-bold text-white tracking-tight">
+                              {kot.table_id}
+                            </span>
+                          )}
                           <span className="font-mono text-xs text-[#9CA3AF]">
                             {kot.kot_id}
                           </span>
                         </div>
-                        <p className="text-xs text-[#D1D5DB] mt-0.5 truncate">
+                        <p className="text-xs text-[#D1D5DB] mt-1 truncate">
                           {kot.customer_name} ·{' '}
                           <span className="font-mono text-[#9CA3AF]">{kot.bill_id}</span>
                         </p>
@@ -583,7 +660,10 @@ export function OrderPortal() {
                 >
                   <div>
                     <p className="text-sm font-bold text-white">
-                      {item.table_id} · {item.customer_name}
+                      {isTakeawayOrder(item)
+                        ? `PARCEL ${item.token_number || ''}`.trim()
+                        : item.table_id}{' '}
+                      · {item.customer_name}
                     </p>
                     <p className="text-xs text-[#9CA3AF] font-mono">
                       {item.kot_id} · {item.station} · {item.itemCount} items
@@ -718,28 +798,71 @@ export function OrderPortal() {
               {/* Left 7 cols: Table + Bill target + Menu Picker */}
               <div className="lg:col-span-7 flex flex-col overflow-hidden border-b lg:border-b-0 lg:border-r border-[#2B3038]">
                 <div className="p-4 space-y-3 border-b border-[#2B3038] bg-[#181B20]">
-                  {/* Table Selector */}
-                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-                    {[...cafe.tables.map((t) => t.id), 'Takeaway'].map((tId) => (
-                      <button
-                        key={tId}
-                        type="button"
-                        onClick={() => void loadTableBills(tId)}
-                        className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 border transition-colors ${
-                          assistTableId === tId
-                            ? 'bg-[#0891B2] border-[#0891B2] text-white'
-                            : 'bg-[#0E1013] border-[#2B3038] text-[#D1D5DB]'
-                        }`}
-                      >
-                        {tId}
-                      </button>
-                    ))}
+                  {/* Segmented Dine-In | Takeaway / Parcel Toggle */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#0E1013] border border-[#2B3038]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAssistOrderType('DINE_IN');
+                        setAssistWaiveParcel(false);
+                        const nextTable =
+                          assistTableId === 'Takeaway'
+                            ? cafe.tables[0]?.id || 'T1'
+                            : assistTableId;
+                        void loadTableBills(nextTable);
+                      }}
+                      className={`min-h-[40px] rounded-lg text-xs font-bold transition-colors ${
+                        assistOrderType === 'DINE_IN'
+                          ? 'bg-[#0891B2] text-white'
+                          : 'text-[#9CA3AF] hover:text-white'
+                      }`}
+                    >
+                      Dine-In Table
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAssistOrderType('TAKEAWAY');
+                        setAssistWaiveParcel(false);
+                        void loadTableBills('Takeaway');
+                      }}
+                      className={`min-h-[40px] rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                        assistOrderType === 'TAKEAWAY'
+                          ? 'bg-[#7C3AED] text-white'
+                          : 'text-[#9CA3AF] hover:text-white'
+                      }`}
+                    >
+                      <Package className="w-3.5 h-3.5" />
+                      <span>Takeaway / Parcel</span>
+                    </button>
                   </div>
 
-                  {/* Bill Target (Add-On to Existing OR Start New Bill) */}
+                  {/* Table Selector (Dine-In Only) */}
+                  {assistOrderType === 'DINE_IN' && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                      {cafe.tables.map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => void loadTableBills(t.id)}
+                          className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 border transition-colors ${
+                            assistTableId === t.id
+                              ? 'bg-[#0891B2] border-[#0891B2] text-white'
+                              : 'bg-[#0E1013] border-[#2B3038] text-[#D1D5DB]'
+                          }`}
+                        >
+                          {t.id}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Bill Target (Add-On to Existing OR Start New Bill / Token) */}
                   <div className="space-y-2">
                     <p className="text-xs font-semibold text-[#9CA3AF]">
-                      Destination Bill on {assistTableId}:
+                      {assistOrderType === 'TAKEAWAY'
+                        ? 'Takeaway Parcel Destination:'
+                        : `Destination Bill on ${assistTableId}:`}
                     </p>
                     {loadingTableBills ? (
                       <p className="text-xs text-[#9CA3AF]">Checking open bills...</p>
@@ -750,11 +873,15 @@ export function OrderPortal() {
                           onClick={() => setTargetBillId('NEW')}
                           className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold border ${
                             targetBillId === 'NEW'
-                              ? 'bg-[#EA580C] border-[#EA580C] text-white'
+                              ? assistOrderType === 'TAKEAWAY'
+                                ? 'bg-[#7C3AED] border-[#7C3AED] text-white'
+                                : 'bg-[#EA580C] border-[#EA580C] text-white'
                               : 'bg-[#0E1013] border-[#2B3038] text-[#D1D5DB]'
                           }`}
                         >
-                          + Start New Bill
+                          {assistOrderType === 'TAKEAWAY'
+                            ? '+ New Parcel Token (Auto)'
+                            : '+ Start New Bill'}
                         </button>
                         {tableOpenBills.map((b) => (
                           <button
@@ -763,11 +890,15 @@ export function OrderPortal() {
                             onClick={() => setTargetBillId(b.bill_id)}
                             className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold border ${
                               targetBillId === b.bill_id
-                                ? 'bg-[#EA580C] border-[#EA580C] text-white'
+                                ? assistOrderType === 'TAKEAWAY'
+                                  ? 'bg-[#7C3AED] border-[#7C3AED] text-white'
+                                  : 'bg-[#EA580C] border-[#EA580C] text-white'
                                 : 'bg-[#0E1013] border-[#2B3038] text-[#D1D5DB]'
                             }`}
                           >
-                            Add-On: {b.customer_name} ({formatINR(b.total)})
+                            Add-On:{' '}
+                            {b.token_number ? `${b.token_number} · ` : ''}
+                            {b.customer_name} ({formatINR(b.total)})
                           </button>
                         ))}
                       </div>
@@ -779,7 +910,11 @@ export function OrderPortal() {
                           type="text"
                           value={assistName}
                           onChange={(e) => setAssistName(e.target.value)}
-                          placeholder="Guest Name (Walk-in Guest)"
+                          placeholder={
+                            assistOrderType === 'TAKEAWAY'
+                              ? 'Guest Name (Optional · Auto Token)'
+                              : 'Guest Name (Walk-in Guest)'
+                          }
                           className="min-h-[42px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#0891B2]"
                         />
                         <input
@@ -825,29 +960,58 @@ export function OrderPortal() {
 
                 {/* Fast Touch Menu Grid */}
                 <div className="flex-1 overflow-y-auto p-3 grid grid-cols-2 sm:grid-cols-3 gap-2 content-start">
-                  {assistFilteredItems.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => quickAddAssist(item)}
-                      className="min-h-[82px] p-3 rounded-xl bg-[#181B20] hover:bg-[#22272F] border border-[#2B3038] text-left flex flex-col justify-between transition-colors active:scale-[0.98]"
-                    >
-                      <div className="flex items-start justify-between gap-1.5">
-                        <span className="text-xs font-semibold text-white line-clamp-2 leading-snug">
-                          {item.name}
-                        </span>
-                        <DietaryMark dietary={item.dietary} dark />
-                      </div>
-                      <div className="flex items-center justify-between mt-2">
-                        <span className="font-mono text-xs font-bold text-amber-400 tabular-nums">
-                          {formatINR(item.price)}
-                        </span>
-                        <span className="text-[10px] text-[#9CA3AF]">
-                          {item.station === 'BARISTA' ? 'Bar' : 'Kit'}
-                        </span>
-                      </div>
-                    </button>
-                  ))}
+                  {(() => {
+                    const nowAssist = new Date();
+                    return assistFilteredItems.map((item) => {
+                      const pricing = getEffectiveItemPricing(
+                        item,
+                        categoryMap,
+                        nowAssist
+                      );
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => quickAddAssist(item)}
+                          className="min-h-[86px] p-3 rounded-xl bg-[#181B20] hover:bg-[#22272F] border border-[#2B3038] text-left flex flex-col justify-between transition-colors active:scale-[0.98]"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <span className="text-xs font-semibold text-white line-clamp-2 leading-snug">
+                              {item.name}
+                            </span>
+                            <DietaryMark dietary={item.dietary} dark />
+                          </div>
+                          <div className="mt-2 space-y-0.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <div className="flex items-baseline gap-1.5 font-mono text-xs tabular-nums">
+                                {pricing.isDiscounted && (
+                                  <span className="line-through text-[#9CA3AF] text-[10px]">
+                                    {formatINR(pricing.originalPrice)}
+                                  </span>
+                                )}
+                                <span className="font-bold text-amber-400">
+                                  {formatINR(pricing.effectivePrice)}
+                                </span>
+                              </div>
+                              <span className="text-[10px] text-[#9CA3AF]">
+                                {item.station === 'BARISTA' ? 'Bar' : 'Kit'}
+                              </span>
+                            </div>
+                            {pricing.isDiscounted && (
+                              <span className="block text-[10px] font-bold text-emerald-400 truncate">
+                                Happy Hour -{pricing.discountPercent}%
+                              </span>
+                            )}
+                            {!pricing.isAvailable && pricing.scheduleWindowText && (
+                              <span className="block text-[10px] text-amber-300/80 truncate">
+                                Scheduled: {pricing.scheduleWindowText}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
 
@@ -918,7 +1082,45 @@ export function OrderPortal() {
                   )}
                 </div>
 
-                <div className="p-4 border-t border-[#2B3038] space-y-3 bg-[#14171C]">
+                <div className="p-4 border-t border-[#2B3038] space-y-2.5 bg-[#14171C]">
+                  {assistOrderType === 'TAKEAWAY' && (
+                    <div className="rounded-xl border border-purple-500/40 bg-purple-500/10 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="font-semibold text-white">
+                          Parcel Packaging Charge
+                        </span>
+                        <span className="block text-[11px] text-[#9CA3AF] font-mono tabular-nums">
+                          {assistSelectedExistingBill?.parcel_charge_waived || assistWaiveParcel
+                            ? 'Waived (₹0)'
+                            : cafe.settings.parcelChargeMode === 'NONE'
+                            ? 'Disabled in Settings'
+                            : cafe.settings.parcelChargeMode === 'FLAT'
+                            ? `Flat ₹${cafe.settings.parcelChargeAmount ?? 15}/bill`
+                            : `₹${cafe.settings.parcelChargeAmount ?? 15} × item qty`}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono font-bold text-purple-300 tabular-nums">
+                          {formatINR(assistParcelCharge)}
+                        </span>
+                        {targetBillId === 'NEW' &&
+                          cafe.settings.parcelChargeMode !== 'NONE' && (
+                            <button
+                              type="button"
+                              onClick={() => setAssistWaiveParcel((w) => !w)}
+                              className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border ${
+                                assistWaiveParcel
+                                  ? 'bg-[#7C3AED] border-[#7C3AED] text-white'
+                                  : 'bg-[#181B20] border-[#2B3038] text-[#D1D5DB]'
+                              }`}
+                            >
+                              {assistWaiveParcel ? 'Waived ✓' : 'Waive'}
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex justify-between text-sm font-bold text-white">
                     <span>Est. Total (incl. 5% GST)</span>
                     <span className="font-mono tabular-nums">{formatINR(assistTotal)}</span>
@@ -927,9 +1129,19 @@ export function OrderPortal() {
                     type="button"
                     disabled={assistCart.length === 0 || submittingAssist}
                     onClick={handleSubmitAssistedOrder}
-                    className="w-full min-h-[50px] rounded-xl bg-[#0891B2] hover:bg-[#0E7490] disabled:opacity-40 text-white font-bold text-sm transition-transform active:scale-[0.98]"
+                    className={`w-full min-h-[50px] rounded-xl disabled:opacity-40 text-white font-bold text-sm transition-transform active:scale-[0.98] ${
+                      assistOrderType === 'TAKEAWAY'
+                        ? 'bg-[#7C3AED] hover:bg-[#6D28D9]'
+                        : 'bg-[#0891B2] hover:bg-[#0E7490]'
+                    }`}
                   >
-                    {submittingAssist ? 'Dispatching...' : 'Send to Kitchen & Bill'}
+                    {submittingAssist
+                      ? 'Dispatching...'
+                      : assistOrderType === 'TAKEAWAY'
+                      ? targetBillId !== 'NEW'
+                        ? 'Add to Parcel & Send KOT'
+                        : 'Generate Parcel Token & Send KOT'
+                      : 'Send to Kitchen & Bill'}
                   </button>
                 </div>
               </div>
@@ -938,14 +1150,23 @@ export function OrderPortal() {
         </div>
       )}
 
-      {assistCustomItem && (
-        <ItemCustomizerSheet
-          item={assistCustomItem}
-          dark
-          onClose={() => setAssistCustomItem(null)}
-          onConfirm={addAssistCartItem}
-        />
-      )}
+      {assistCustomItem && (() => {
+        const pricing = getEffectiveItemPricing(
+          assistCustomItem,
+          categoryMap,
+          new Date()
+        );
+        return (
+          <ItemCustomizerSheet
+            item={assistCustomItem}
+            effectiveBasePrice={pricing.effectivePrice}
+            promoLabel={pricing.promoLabel}
+            dark
+            onClose={() => setAssistCustomItem(null)}
+            onConfirm={addAssistCartItem}
+          />
+        );
+      })()}
     </div>
   );
 }

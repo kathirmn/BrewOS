@@ -1,17 +1,36 @@
 import {
   AuditLog,
   Bill,
+  BillItem,
+  BillSource,
   CafeDoc,
+  CustomerProfileDoc,
+  DailySummaryDoc,
   DietaryTag,
+  DiscountType,
   KOT,
   MenuGroup,
   MenuItem,
   ModifierGroup,
+  OrderType,
+  PaymentMethod,
+  PaymentSplits,
   ServiceRequest,
   Station,
   TableInfo,
 } from '../types/brewos';
-import { computeBillTotals } from '../utils/billing';
+import { computeBillTotals, getLocalDateKey, roundMoney } from '../utils/billing';
+import {
+  applyBillToDailySummary,
+  applyVoidToDailySummary,
+  createEmptyDailySummary,
+  DEFAULT_MISSING_REGULAR_WHATSAPP_TEMPLATE,
+  DEFAULT_VIP_WHATSAPP_TEMPLATE,
+  getLocalDateKeyOffset,
+  getLocalMonthKey,
+  normalize10DigitPhone,
+} from '../utils/analytics';
+import { buildCategoriesFromMenuItems } from '../utils/menuSchedule';
 
 export const MENU_IMAGES = {
   BIRIYANI_TANDOORI: '/src/assets/images/dish_biriyani_tandoori_1796142891926.jpg',
@@ -889,6 +908,7 @@ export function buildDefaultTables(count = 8): TableInfo[] {
 }
 
 export function createInitialCafeDoc(): CafeDoc {
+  const menuItems = buildCompleteSeedMenu();
   return {
     cafe_id: 'default_cafe',
     settings: {
@@ -897,6 +917,14 @@ export function createInitialCafeDoc(): CafeDoc {
       address: '42 MG Road, Indiranagar, Bengaluru 560038',
       phone: '+91 98450 22190',
       gstin: '29AABCB4120F1Z5',
+      upiId: '',
+      upiPayeeName: '',
+      ownerWhatsappNumber: '',
+      parcelChargeMode: 'PER_ITEM',
+      parcelChargeAmount: 15,
+      googleReviewUrl: '',
+      vipWhatsappTemplate: DEFAULT_VIP_WHATSAPP_TEMPLATE,
+      missingRegularWhatsappTemplate: DEFAULT_MISSING_REGULAR_WHATSAPP_TEMPLATE,
       dailyPinEnabled: false,
       dailyPin: '4829',
       ownerPin: '1234',
@@ -904,7 +932,10 @@ export function createInitialCafeDoc(): CafeDoc {
       receiptWidth: '80mm',
     },
     tables: buildDefaultTables(8),
-    menuItems: buildCompleteSeedMenu(),
+    menuItems,
+    categories: buildCategoriesFromMenuItems(menuItems, CATEGORY_IMAGE_MAP),
+    takeawayTokenDate: new Date().toLocaleDateString('en-CA'),
+    lastTakeawayToken: 100,
     updated_at: Date.now(),
   };
 }
@@ -915,6 +946,8 @@ export interface LocalStoreSnapshot {
   kots: KOT[];
   serviceRequests: ServiceRequest[];
   auditLogs: AuditLog[];
+  dailySummaries: Record<string, DailySummaryDoc>;
+  customers: Record<string, CustomerProfileDoc>;
 }
 
 export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
@@ -1077,124 +1110,6 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     paid_at: null,
   };
 
-  // Seed 2 PAID archived bills for instant Analytics, Archive & CRM testing
-  const paid1Items = [
-    {
-      uid: 'bi_paid_1',
-      menu_item_id: 'gravy_pbm',
-      name: 'Paneer Butter Masala',
-      category: 'Indian Gravy',
-      dietary: 'VEG' as DietaryTag,
-      station: 'KITCHEN' as Station,
-      base_price: 150,
-      unit_price: 150,
-      quantity: 1,
-      modifiers: [],
-      note: '',
-      kot_id: 'KOT-098',
-      added_at: now - 95 * min,
-    },
-    {
-      uid: 'bi_paid_2',
-      menu_item_id: 'rotti_butter_naan',
-      name: 'Butter Naan',
-      category: 'Rotti',
-      dietary: 'VEG' as DietaryTag,
-      station: 'KITCHEN' as Station,
-      base_price: 25,
-      unit_price: 25,
-      quantity: 3,
-      modifiers: [],
-      note: '',
-      kot_id: 'KOT-098',
-      added_at: now - 95 * min,
-    },
-    {
-      uid: 'bi_paid_3',
-      menu_item_id: 'juice_pomegranate',
-      name: 'Pomegranate Juice',
-      category: 'Fresh Juice',
-      dietary: 'VEG' as DietaryTag,
-      station: 'BARISTA' as Station,
-      base_price: 40,
-      unit_price: 40,
-      quantity: 2,
-      modifiers: [],
-      note: '',
-      kot_id: 'KOT-099',
-      added_at: now - 95 * min,
-    },
-  ];
-  const tp1 = computeBillTotals(paid1Items, 'NONE', 0);
-  const paidBill1: Bill = {
-    bill_id: 'BOS-0998',
-    cafe_id: 'default_cafe',
-    table_id: 'T1',
-    customer_name: 'Divya Krishnan',
-    customer_phone: '9900188776',
-    session_token: 'seed_sess_divya',
-    source: 'QR',
-    status: 'PAID',
-    items: paid1Items,
-    discount_type: 'NONE',
-    discount_value: 0,
-    ...tp1,
-    payment_method: 'UPI',
-    created_at: now - 95 * min,
-    paid_at: now - 55 * min,
-  };
-
-  const paid2Items = [
-    {
-      uid: 'bi_paid_4',
-      menu_item_id: 'tand_half',
-      name: 'Tandoori Half',
-      category: 'Tandoori',
-      dietary: 'NON_VEG' as DietaryTag,
-      station: 'KITCHEN' as Station,
-      base_price: 150,
-      unit_price: 150,
-      quantity: 2,
-      modifiers: [],
-      note: '',
-      kot_id: 'KOT-096',
-      added_at: now - 160 * min,
-    },
-    {
-      uid: 'bi_paid_5',
-      menu_item_id: 'chicken_rn',
-      name: 'Chicken Rice / Noodles',
-      category: 'Fried Rice / Noodles (Non-Veg)',
-      dietary: 'NON_VEG' as DietaryTag,
-      station: 'KITCHEN' as Station,
-      base_price: 120,
-      unit_price: 120,
-      quantity: 2,
-      modifiers: [{ groupName: 'Choose Style', optionLabel: 'Fried Rice', priceDelta: 0 }],
-      note: '',
-      kot_id: 'KOT-096',
-      added_at: now - 160 * min,
-    },
-  ];
-  const tp2 = computeBillTotals(paid2Items, 'PERCENT', 5);
-  const paidBill2: Bill = {
-    bill_id: 'BOS-0997',
-    cafe_id: 'default_cafe',
-    table_id: 'T6',
-    customer_name: 'Karthik Rao',
-    customer_phone: '9845011223',
-    session_token: 'seed_sess_karthik',
-    source: 'ADMIN_POS',
-    status: 'PAID',
-    items: paid2Items,
-    discount_type: 'PERCENT',
-    discount_value: 5,
-    ...tp2,
-    payment_method: 'CARD',
-    created_at: now - 160 * min,
-    paid_at: now - 110 * min,
-  };
-
   const kots: KOT[] = [
     {
       kot_id: 'KOT-101',
@@ -1330,25 +1245,429 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     },
   ];
 
+  // Build complete 7-day realistic fake order dataset (today + past 6 days)
+  const demo = buildSevenDayDemoDataset(cafe.menuItems);
+
+  return {
+    cafe,
+    bills: [openBill1, openBill2, openBill3, ...demo.bills],
+    kots,
+    serviceRequests,
+    auditLogs: demo.auditLogs,
+    dailySummaries: demo.dailySummaries,
+    customers: demo.customers,
+  };
+}
+
+function localDayTimestamp(dayOffset: number, hour24: number, minute: number): number {
+  const d = new Date();
+  d.setDate(d.getDate() + dayOffset);
+  d.setHours(hour24, minute, 0, 0);
+  return d.getTime();
+}
+
+export interface SevenDayDemoDataset {
+  bills: Bill[];
+  auditLogs: AuditLog[];
+  dailySummaries: Record<string, DailySummaryDoc>;
+  customers: Record<string, CustomerProfileDoc>;
+  missingRegularCustomers: Record<string, CustomerProfileDoc>;
+}
+
+/**
+ * Generates a realistic, deterministic 7-day fake order dataset (offsets 0..-6)
+ * using real MenuItems from the catalog so Analytics (Overview, Heatmap, SLA,
+ * Category Pareto, Frequently Bought Together pairings, VIP & Missing Regulars,
+ * GST CSV export, Void Audit Log, and Day-End Z-Report) can be evaluated immediately.
+ */
+export function buildSevenDayDemoDataset(menuItemsInput?: MenuItem[]): SevenDayDemoDataset {
+  const catalog = menuItemsInput && menuItemsInput.length > 0 ? menuItemsInput : buildCompleteSeedMenu();
+  const byId = new Map<string, MenuItem>(catalog.map((m) => [m.id, m]));
+  const fallbackItem = catalog[0];
+
+  const resolveMenuItem = (id: string): MenuItem => byId.get(id) || fallbackItem;
+
+  interface ComboTemplate {
+    lines: Array<{ id: string; qty: number }>;
+  }
+
+  const COMBOS: ComboTemplate[] = [
+    // Biriyani + Mojito / Mint Lemon + Starters (frequent pairing!)
+    { lines: [{ id: 'biriyani_malabar_chk', qty: 2 }, { id: 'mocktail_mint_mojito', qty: 2 }] },
+    { lines: [{ id: 'biriyani_malabar_chk', qty: 1 }, { id: 'chk_65', qty: 1 }, { id: 'mocktail_mint_mojito', qty: 1 }] },
+    // Coffee Frappe + Peri Peri Fries (high-confidence pairing!)
+    { lines: [{ id: 'coffee_hazelnut_frappe', qty: 2 }, { id: 'starter_peri_fries', qty: 1 }] },
+    { lines: [{ id: 'coffee_hazelnut_frappe', qty: 1 }, { id: 'starter_peri_fries', qty: 1 }, { id: 'burger_fried_chk', qty: 1 }] },
+    // Shawarma + Cold Coffee / Fries
+    { lines: [{ id: 'shawarma_spl_roll', qty: 2 }, { id: 'coffee_cold', qty: 2 }] },
+    { lines: [{ id: 'shawarma_roll', qty: 2 }, { id: 'starter_peri_fries', qty: 1 }, { id: 'mocktail_mint_mojito', qty: 1 }] },
+    // Indian Gravy + Butter Naan + Fresh Juice
+    { lines: [{ id: 'gravy_pbm', qty: 1 }, { id: 'rotti_butter_naan', qty: 3 }, { id: 'juice_pomegranate', qty: 2 }] },
+    { lines: [{ id: 'gravy_butter_chk', qty: 1 }, { id: 'rotti_garlic_naan', qty: 3 }, { id: 'juice_mint_lemon', qty: 2 }] },
+    // Wok Fried Rice / Noodles + Chilly Chicken
+    { lines: [{ id: 'chicken_rn', qty: 2 }, { id: 'chk_chilly', qty: 1 }, { id: 'mocktail_blue_crush', qty: 1 }] },
+    { lines: [{ id: 'schezwan_veg_rn', qty: 1 }, { id: 'mush_pan_chilly', qty: 1 }, { id: 'coffee_caramel_frappe', qty: 1 }] },
+    // Tandoori + Romali Rotti
+    { lines: [{ id: 'tand_half', qty: 1 }, { id: 'rotti_romali', qty: 3 }, { id: 'juice_watermelon', qty: 2 }] },
+    // Evening Snacks: Chicken Lollipop / Popcorn + Oreo Shake
+    { lines: [{ id: 'chk_lollipop', qty: 1 }, { id: 'shake_oreo', qty: 2 }] },
+    { lines: [{ id: 'starter_chk_popcorn', qty: 1 }, { id: 'shake_kitkat', qty: 1 }, { id: 'maggi_chicken', qty: 1 }] },
+    // Breakfast / Quick Bite
+    { lines: [{ id: 'sand_chicken', qty: 1 }, { id: 'coffee_cold', qty: 1 }] },
+    { lines: [{ id: 'biriyani_beef', qty: 1 }, { id: 'juice_mint_lemon', qty: 1 }] },
+  ];
+
+  const GUESTS: Array<{ name: string; phone: string }> = [
+    { name: 'Divya Krishnan', phone: '9900188776' },
+    { name: 'Aarav Menon', phone: '9845011223' },
+    { name: 'Karthik Rao', phone: '9845099881' },
+    { name: 'Meera Nair', phone: '9880144556' },
+    { name: 'Rohan Kulkarni', phone: '9741299001' },
+    { name: 'Ananya Iyer', phone: '9980123456' },
+    { name: 'Siddharth Verma', phone: '9611234567' },
+    { name: 'Nandini Reddy', phone: '9739011224' },
+    { name: 'Farhan Siddiqui', phone: '9844077889' },
+    { name: 'Pooja Hegde', phone: '9945033221' },
+    { name: 'Arjun Nambiar', phone: '9880966554' },
+    { name: 'Kavya Sharma', phone: '9740011998' },
+    { name: 'Pranav Joshi', phone: '9900244551' },
+    { name: 'Rhea Kapoor', phone: '9845588112' },
+    { name: 'Nikhil Gowda', phone: '9620099443' },
+    { name: 'Tanvi Bhat', phone: '9731122334' },
+  ];
+
+  // Day specs: offset 0 (Today) back to -6 (6 days ago)
+  const DAY_ORDER_HOURS: Array<{
+    offset: number;
+    hours: Array<[number, number]>;
+    baristaAvgMin: number;
+    baristaBreaches: number;
+    kitchenAvgMin: number;
+    kitchenBreaches: number;
+  }> = [
+    {
+      offset: 0,
+      hours: [[9, 25], [10, 40], [12, 15], [13, 10], [13, 45], [15, 20], [18, 15], [19, 10], [20, 5]],
+      baristaAvgMin: 5.4,
+      baristaBreaches: 0,
+      kitchenAvgMin: 11.2,
+      kitchenBreaches: 1,
+    },
+    {
+      offset: -1,
+      hours: [[9, 45], [11, 15], [12, 30], [13, 5], [13, 50], [14, 25], [17, 40], [18, 25], [19, 15], [19, 55], [20, 40]],
+      baristaAvgMin: 5.8,
+      baristaBreaches: 1,
+      kitchenAvgMin: 12.6,
+      kitchenBreaches: 2,
+    },
+    {
+      offset: -2,
+      hours: [[10, 10], [12, 20], [13, 15], [14, 5], [16, 30], [18, 10], [18, 50], [19, 45], [21, 10]],
+      baristaAvgMin: 6.1,
+      baristaBreaches: 1,
+      kitchenAvgMin: 11.9,
+      kitchenBreaches: 1,
+    },
+    {
+      offset: -3,
+      hours: [[9, 50], [11, 40], [13, 0], [13, 35], [15, 10], [17, 50], [18, 35], [19, 30]],
+      baristaAvgMin: 5.2,
+      baristaBreaches: 0,
+      kitchenAvgMin: 10.7,
+      kitchenBreaches: 1,
+    },
+    {
+      offset: -4,
+      hours: [[10, 20], [12, 10], [12, 55], [13, 40], [14, 30], [17, 15], [18, 20], [19, 5], [20, 15], [21, 5]],
+      baristaAvgMin: 6.5,
+      baristaBreaches: 1,
+      kitchenAvgMin: 13.8,
+      kitchenBreaches: 3,
+    },
+    {
+      offset: -5,
+      hours: [[9, 30], [12, 40], [13, 25], [16, 15], [18, 40], [19, 25], [20, 30]],
+      baristaAvgMin: 5.7,
+      baristaBreaches: 0,
+      kitchenAvgMin: 11.1,
+      kitchenBreaches: 1,
+    },
+    {
+      offset: -6,
+      hours: [[10, 5], [12, 5], [13, 15], [13, 55], [15, 40], [18, 5], [19, 0], [19, 50], [20, 50]],
+      baristaAvgMin: 6.0,
+      baristaBreaches: 1,
+      kitchenAvgMin: 12.1,
+      kitchenBreaches: 2,
+    },
+  ];
+
+  const bills: Bill[] = [];
+  const tables = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8'];
+  const sources: BillSource[] = ['QR', 'QR', 'ADMIN_POS', 'ORDER_PORTAL'];
+  let tokenCounter = 101;
+  let globalBillSeq = 0;
+
+  // Build bills chronologically from oldest (-6) to today (0) so customer visits roll up accurately
+  const orderedDays = [...DAY_ORDER_HOURS].sort((a, b) => a.offset - b.offset);
+
+  for (const daySpec of orderedDays) {
+    const absOffset = Math.abs(daySpec.offset);
+    daySpec.hours.forEach(([hour, minute], idxInDay) => {
+      globalBillSeq += 1;
+      const combo = COMBOS[(globalBillSeq * 3 + idxInDay) % COMBOS.length];
+      // Bias frequent repeat VIP visits to first 5 guests so VIP table shines
+      const guestIdx =
+        globalBillSeq % 3 === 0
+          ? globalBillSeq % 5
+          : (globalBillSeq + idxInDay * 2) % GUESTS.length;
+      const guest = GUESTS[guestIdx];
+
+      const isTakeaway = (globalBillSeq + idxInDay) % 4 === 0;
+      const tableId = isTakeaway ? 'Takeaway' : tables[(globalBillSeq + idxInDay) % tables.length];
+      const orderType: OrderType = isTakeaway ? 'TAKEAWAY' : 'DINE_IN';
+      const tokenNumber = isTakeaway ? `#${tokenCounter++}` : undefined;
+
+      const createdAt = localDayTimestamp(daySpec.offset, hour, minute);
+      const paidAt = createdAt + (18 + (idxInDay % 4) * 6) * 60 * 1000;
+      const billId = `BOS-DEMO-D${absOffset}-${String(idxInDay + 1).padStart(2, '0')}`;
+
+      const items: BillItem[] = combo.lines.map((line, lineIdx) => {
+        const m = resolveMenuItem(line.id);
+        return {
+          uid: `bi_demo_${absOffset}_${idxInDay}_${lineIdx}`,
+          menu_item_id: m.id,
+          name: m.name,
+          category: m.category,
+          dietary: m.dietary,
+          station: m.station,
+          base_price: m.price,
+          unit_price: m.price,
+          quantity: line.qty,
+          modifiers: [],
+          note: '',
+          kot_id: `KOT-D${absOffset}-${idxInDay + 1}`,
+          added_at: createdAt,
+        };
+      });
+
+      const totalQty = items.reduce((s, i) => s + i.quantity, 0);
+      const parcelCharge = isTakeaway ? totalQty * 15 : 0;
+
+      // Occasional discount (~20% of bills)
+      let discountType: DiscountType = 'NONE';
+      let discountValue = 0;
+      if (globalBillSeq % 5 === 0) {
+        discountType = 'PERCENT';
+        discountValue = 10;
+      } else if (globalBillSeq % 9 === 0) {
+        discountType = 'FLAT';
+        discountValue = 30;
+      }
+
+      const totals = computeBillTotals(items, discountType, discountValue, parcelCharge);
+
+      // Realistic payment mix: UPI ~58%, Cash ~22%, Card ~12%, Split ~8%
+      const payRoll = globalBillSeq % 12;
+      let paymentMethod: PaymentMethod = 'UPI';
+      let paymentSplits: PaymentSplits | undefined;
+      if (payRoll === 11) {
+        paymentMethod = 'SPLIT';
+        const upiPart = Math.round(totals.total * 0.6);
+        const cashPart = roundMoney(totals.total - upiPart);
+        paymentSplits = { cash: cashPart, upi: upiPart, card: 0 };
+      } else if (payRoll >= 8) {
+        paymentMethod = 'CASH';
+      } else if (payRoll === 7) {
+        paymentMethod = 'CARD';
+      } else {
+        paymentMethod = 'UPI';
+      }
+
+      bills.push({
+        bill_id: billId,
+        cafe_id: 'default_cafe',
+        table_id: tableId,
+        order_type: orderType,
+        token_number: tokenNumber,
+        customer_name: guest.name,
+        customer_phone: guest.phone,
+        session_token: `demo_sess_${absOffset}_${idxInDay}`,
+        source: isTakeaway ? 'ADMIN_POS' : sources[globalBillSeq % sources.length],
+        status: 'PAID',
+        items,
+        discount_type: discountType,
+        discount_value: discountValue,
+        ...totals,
+        payment_method: paymentMethod,
+        payment_splits: paymentSplits,
+        created_at: createdAt,
+        paid_at: paidAt,
+        paid_month: getLocalMonthKey(paidAt),
+      });
+    });
+  }
+
+  // Void audit logs spread across the 7 days
   const auditLogs: AuditLog[] = [
     {
-      log_id: 'AUD-901',
+      log_id: 'AUD-DEMO-1',
       action: 'VOID_ITEM',
-      bill_id: 'BOS-0997',
+      bill_id: 'BOS-DEMO-D0-03',
       table_id: 'T6',
       item_name: 'Peri Peri Fries',
       item_amount: 70,
       reason: 'Guest changed mind before frying',
       actor_role: 'CASHIER',
-      created_at: now - 130 * min,
+      created_at: localDayTimestamp(0, 12, 22),
+    },
+    {
+      log_id: 'AUD-DEMO-2',
+      action: 'VOID_ITEM',
+      bill_id: 'BOS-DEMO-D1-05',
+      table_id: 'T3',
+      item_name: 'Mint Lime Mojito',
+      item_amount: 50,
+      reason: 'Duplicate tap from table QR',
+      actor_role: 'CASHIER',
+      created_at: localDayTimestamp(-1, 13, 54),
+    },
+    {
+      log_id: 'AUD-DEMO-3',
+      action: 'VOID_ITEM',
+      bill_id: 'BOS-DEMO-D3-04',
+      table_id: 'T2',
+      item_name: 'Spl. Shawarma Roll',
+      item_amount: 100,
+      reason: 'Switched to Malabar Chicken Biriyani',
+      actor_role: 'OWNER',
+      created_at: localDayTimestamp(-3, 13, 40),
+    },
+    {
+      log_id: 'AUD-DEMO-4',
+      action: 'VOID_ITEM',
+      bill_id: 'BOS-DEMO-D4-07',
+      table_id: 'T5',
+      item_name: 'Chicken Lollipop',
+      item_amount: 180,
+      reason: 'Kitchen out of batch before prep',
+      actor_role: 'OWNER',
+      created_at: localDayTimestamp(-4, 18, 28),
+    },
+    {
+      log_id: 'AUD-DEMO-5',
+      action: 'VOID_ITEM',
+      bill_id: 'BOS-DEMO-D6-06',
+      table_id: 'T1',
+      item_name: 'Oreo Blended',
+      item_amount: 100,
+      reason: 'Guest requested cold coffee instead',
+      actor_role: 'CASHIER',
+      created_at: localDayTimestamp(-6, 18, 12),
     },
   ];
 
+  // Missing Regulars (3+ visits, last seen 24-34 days ago) so Retention outreach works out of the box
+  const nowTs = Date.now();
+  const dayMs = 86400 * 1000;
+  const missingRegularCustomers: Record<string, CustomerProfileDoc> = {
+    '9886055412': {
+      phone: '9886055412',
+      name: 'Sneha Deshmukh',
+      visits: 5,
+      totalSpend: 3290,
+      firstVisitAt: nowTs - 64 * dayMs,
+      lastVisitAt: nowTs - 25 * dayMs,
+    },
+    '9740233819': {
+      phone: '9740233819',
+      name: 'Vikram Shetty',
+      visits: 6,
+      totalSpend: 4180,
+      firstVisitAt: nowTs - 78 * dayMs,
+      lastVisitAt: nowTs - 31 * dayMs,
+    },
+    '9845711029': {
+      phone: '9845711029',
+      name: 'Lavanya Rao',
+      visits: 4,
+      totalSpend: 2450,
+      firstVisitAt: nowTs - 52 * dayMs,
+      lastVisitAt: nowTs - 28 * dayMs,
+    },
+  };
+
+  // Build exact dailySummaries & customers from bills + voids + KOT SLA stats
+  const dailySummaries: Record<string, DailySummaryDoc> = {};
+  const customers: Record<string, CustomerProfileDoc> = { ...missingRegularCustomers };
+
+  for (const bill of bills) {
+    const ts = bill.paid_at || bill.created_at;
+    const dk = getLocalDateKey(ts);
+    let summary = dailySummaries[dk];
+    if (!summary) {
+      summary = createEmptyDailySummary(dk);
+      dailySummaries[dk] = summary;
+    }
+
+    const phone10 = normalize10DigitPhone(bill.customer_phone);
+    let kind: 'NEW' | 'REPEAT' | 'WALKIN' = 'WALKIN';
+    if (phone10) {
+      const existing = customers[phone10];
+      if (existing) {
+        kind = 'REPEAT';
+        existing.name = bill.customer_name || existing.name;
+        existing.visits += 1;
+        existing.totalSpend = roundMoney(existing.totalSpend + bill.total);
+        existing.firstVisitAt = Math.min(existing.firstVisitAt, ts);
+        existing.lastVisitAt = Math.max(existing.lastVisitAt, ts);
+      } else {
+        kind = 'NEW';
+        customers[phone10] = {
+          phone: phone10,
+          name: bill.customer_name,
+          visits: 1,
+          totalSpend: roundMoney(bill.total),
+          firstVisitAt: ts,
+          lastVisitAt: ts,
+        };
+      }
+    }
+
+    applyBillToDailySummary(summary, bill, kind);
+  }
+
+  for (const log of auditLogs) {
+    const dk = getLocalDateKey(log.created_at);
+    const summary = dailySummaries[dk] || (dailySummaries[dk] = createEmptyDailySummary(dk));
+    applyVoidToDailySummary(summary, log.item_amount);
+  }
+
+  for (const daySpec of DAY_ORDER_HOURS) {
+    const dk = getLocalDateKeyOffset(daySpec.offset);
+    const summary = dailySummaries[dk] || (dailySummaries[dk] = createEmptyDailySummary(dk));
+    const baristaCount = Math.max(6, Math.round(summary.paidBillsCount * 0.85));
+    const kitchenCount = Math.max(7, summary.paidBillsCount);
+    summary.kotStats = {
+      baristaCount,
+      baristaTotalMs: Math.round(baristaCount * daySpec.baristaAvgMin * 60000),
+      baristaBreaches: daySpec.baristaBreaches,
+      kitchenCount,
+      kitchenTotalMs: Math.round(kitchenCount * daySpec.kitchenAvgMin * 60000),
+      kitchenBreaches: daySpec.kitchenBreaches,
+    };
+  }
+
+  // Sort bills newest-first to match live bill order
+  bills.sort((a, b) => (b.paid_at || b.created_at) - (a.paid_at || a.created_at));
+
   return {
-    cafe,
-    bills: [openBill1, openBill2, openBill3, paidBill1, paidBill2],
-    kots,
-    serviceRequests,
+    bills,
     auditLogs,
+    dailySummaries,
+    customers,
+    missingRegularCustomers,
   };
 }
+

@@ -79,6 +79,8 @@ export function PortalDataProvider({
     return () => unsubCafe();
   }, []);
 
+  const isMyBillPaid = myBill?.status === 'PAID';
+
   // Portal-Scoped Live Listeners (Strict Rule 2 & Rule 4)
   useEffect(() => {
     const unsubs: Array<() => void> = [];
@@ -93,11 +95,6 @@ export function PortalDataProvider({
         unsubs.push(
           subscribeBillById(myBillId, (bill) => {
             setMyBill(bill);
-          })
-        );
-        unsubs.push(
-          subscribeKotsByBillId(myBillId, (kots) => {
-            setMyKots(kots);
           })
         );
       } else {
@@ -140,6 +137,19 @@ export function PortalDataProvider({
       unsubs.forEach((fn) => fn());
     };
   }, [portal, myBillId]);
+
+  // Quota Optimization: Customer KOT listener unsubscribes automatically once bill is PAID
+  useEffect(() => {
+    if (portal !== 'customer' || !myBillId || isMyBillPaid) {
+      return;
+    }
+    const unsubKots = subscribeKotsByBillId(myBillId, (kots) => {
+      setMyKots(kots);
+    });
+    return () => {
+      unsubKots();
+    };
+  }, [portal, myBillId, isMyBillPaid]);
 
   return (
     <PortalDataContext.Provider

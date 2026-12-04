@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowRightLeft,
   Ban,
   Bluetooth,
@@ -7,14 +8,17 @@ import {
   GitMerge,
   MessageCircle,
   Printer,
+  QrCode,
+  Settings,
   X,
 } from 'lucide-react';
 import {
   AdminRole,
   Bill,
   CafeDoc,
+  CanonicalPaymentMethod,
   DiscountType,
-  PaymentMethod,
+  PaymentSplits,
 } from '../../types/brewos';
 import {
   mergeBillsAtomic,
@@ -28,9 +32,14 @@ import {
   buildWhatsAppBillUrl,
   computeBillTotals,
   formatINR,
+  isTakeawayOrder,
+  normalizePaymentMethod,
+  roundMoney,
 } from '../../utils/billing';
+import { getEffectiveUpiPayeeName, isValidUpiId } from '../../utils/upi';
 import { DietaryMark } from '../shared/DietaryMark';
 import { ThermalReceiptModal } from '../shared/ThermalReceiptModal';
+import { UpiQrCard } from '../shared/UpiQrCard';
 
 interface BillDetailDrawerProps {
   bill: Bill;
@@ -38,7 +47,10 @@ interface BillDetailDrawerProps {
   cafe: CafeDoc;
   role: AdminRole;
   onClose: () => void;
+  onOpenUpiSettings?: () => void;
 }
+
+const PAYMENT_MODES: CanonicalPaymentMethod[] = ['UPI', 'Cash', 'Card', 'Split'];
 
 export function BillDetailDrawer({
   bill,
@@ -46,11 +58,21 @@ export function BillDetailDrawer({
   cafe,
   role,
   onClose,
+  onOpenUpiSettings,
 }: BillDetailDrawerProps) {
   const [discountType, setDiscountType] = useState<DiscountType>(bill.discount_type);
   const [discountValue, setDiscountValue] = useState<number>(bill.discount_value);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(
-    bill.payment_method || 'UPI'
+  const [paymentMethod, setPaymentMethod] = useState<CanonicalPaymentMethod>(
+    normalizePaymentMethod(bill.payment_method) || 'UPI'
+  );
+  const [splitCashStr, setSplitCashStr] = useState<string>(
+    bill.payment_splits?.cash ? String(bill.payment_splits.cash) : ''
+  );
+  const [splitUpiStr, setSplitUpiStr] = useState<string>(
+    bill.payment_splits?.upi ? String(bill.payment_splits.upi) : ''
+  );
+  const [splitCardStr, setSplitCardStr] = useState<string>(
+    bill.payment_splits?.card ? String(bill.payment_splits.card) : ''
   );
   const [busy, setBusy] = useState(false);
 
@@ -86,10 +108,49 @@ export function BillDetailDrawer({
     return Math.min(maxFlat, Math.max(0, discountValue));
   }, [bill.items, discountType, discountValue, isCashier]);
 
+  const parcelCharge = roundMoney(Math.max(0, bill.parcel_charge || 0));
+  const takeaway = isTakeawayOrder(bill);
+
   const previewTotals = useMemo(
-    () => computeBillTotals(bill.items, discountType, sanitizedDiscountValue),
-    [bill.items, discountType, sanitizedDiscountValue]
+    () =>
+      computeBillTotals(
+        bill.items,
+        discountType,
+        sanitizedDiscountValue,
+        parcelCharge
+      ),
+    [bill.items, discountType, sanitizedDiscountValue, parcelCharge]
   );
+
+  // Parse Split Payment fields safely
+  const parsedSplits = useMemo(() => {
+    const parseAmount = (raw: string): { value: number; valid: boolean } => {
+      const trimmed = raw.trim();
+      if (trimmed === '') return { value: 0, valid: true };
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num < 0) return { value: 0, valid: false };
+      return { value: roundMoney(num), valid: true };
+    };
+    const cash = parseAmount(splitCashStr);
+    const upi = parseAmount(splitUpiStr);
+    const card = parseAmount(splitCardStr);
+    const hasInvalidInput = !cash.valid || !upi.valid || !card.valid;
+    const sum = roundMoney(cash.value + upi.value + card.value);
+    const remaining = roundMoney(previewTotals.total - sum);
+    const isBalanced = Math.abs(remaining) < 0.01;
+    const hasPositiveEntry =
+      previewTotals.total === 0 ? sum === 0 : sum > 0;
+    const isValidToSettle = !hasInvalidInput && isBalanced && hasPositiveEntry;
+
+    return {
+      splits: { cash: cash.value, upi: upi.value, card: card.value } as PaymentSplits,
+      hasInvalidInput,
+      sum,
+      remaining,
+      isBalanced,
+      isValidToSettle,
+    };
+  }, [splitCashStr, splitUpiStr, splitCardStr, previewTotals.total]);
 
   const previewBill: Bill = useMemo(
     () => ({
@@ -98,9 +159,47 @@ export function BillDetailDrawer({
       discount_value: sanitizedDiscountValue,
       ...previewTotals,
       payment_method: paymentMethod,
+      payment_splits: paymentMethod === 'Split' ? parsedSplits.splits : null,
     }),
-    [bill, discountType, sanitizedDiscountValue, previewTotals, paymentMethod]
+    [
+      bill,
+      discountType,
+      sanitizedDiscountValue,
+      previewTotals,
+      paymentMethod,
+      parsedSplits.splits,
+    ]
   );
+
+  // Dynamic UPI QR amount: full total in UPI mode, or exact UPI portion in Split mode
+  const upiConfigured = isValidUpiId(cafe.settings.upiId);
+  const upiPayeeName = getEffectiveUpiPayeeName(cafe.settings);
+  const upiQrAmount =
+    paymentMethod === 'UPI'
+      ? previewTotals.total
+      : paymentMethod === 'Split'
+      ? parsedSplits.splits.upi
+      : 0;
+  const shouldShowUpiSection =
+    (paymentMethod === 'UPI' && previewTotals.total > 0) ||
+    (paymentMethod === 'Split' && parsedSplits.splits.upi > 0);
+
+  const canSettle =
+    !busy && (paymentMethod !== 'Split' || parsedSplits.isValidToSettle);
+
+  const fillRemainingFor = (target: 'cash' | 'upi' | 'card') => {
+    const otherSum =
+      target === 'cash'
+        ? parsedSplits.splits.upi + parsedSplits.splits.card
+        : target === 'upi'
+        ? parsedSplits.splits.cash + parsedSplits.splits.card
+        : parsedSplits.splits.cash + parsedSplits.splits.upi;
+    const rem = roundMoney(Math.max(0, previewTotals.total - otherSum));
+    const formatted = rem > 0 ? String(rem) : '';
+    if (target === 'cash') setSplitCashStr(formatted);
+    if (target === 'upi') setSplitUpiStr(formatted);
+    if (target === 'card') setSplitCardStr(formatted);
+  };
 
   // Group items by KOT batch
   const itemsByKot = useMemo(() => {
@@ -123,9 +222,16 @@ export function BillDetailDrawer({
   };
 
   const handleSettle = async () => {
+    if (!canSettle) return;
     setBusy(true);
     try {
-      await settleBillAtomic(bill, paymentMethod, discountType, sanitizedDiscountValue);
+      await settleBillAtomic(
+        bill,
+        paymentMethod,
+        discountType,
+        sanitizedDiscountValue,
+        paymentMethod === 'Split' ? parsedSplits.splits : null
+      );
       onClose();
     } finally {
       setBusy(false);
@@ -189,10 +295,16 @@ export function BillDetailDrawer({
         {/* Header */}
         <div className="px-5 py-4 border-b border-[#EAE4D9] flex items-start justify-between gap-3 bg-[#FAF8F4]">
           <div>
-            <div className="flex items-center gap-2">
-              <span className="font-display text-xl font-bold text-[#1C1613]">
-                {bill.table_id}
-              </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              {takeaway ? (
+                <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg bg-[#6D28D9] text-white font-mono text-sm font-bold tracking-tight">
+                  PARCEL {bill.token_number || ''}
+                </span>
+              ) : (
+                <span className="font-display text-xl font-bold text-[#1C1613]">
+                  {bill.table_id}
+                </span>
+              )}
               <span className="text-xs text-[#6E6359] font-mono">
                 · {bill.bill_id}
               </span>
@@ -220,30 +332,34 @@ export function BillDetailDrawer({
         </div>
 
         {/* Table Operations Bar */}
-        <div className="px-5 py-2.5 border-b border-[#EAE4D9] bg-white flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setTransferTarget(bill.table_id);
-              setShowTransfer(true);
-            }}
-            className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
-          >
-            <ArrowRightLeft className="w-3.5 h-3.5 text-[#9A4D1A]" />
-            <span>Transfer Table</span>
-          </button>
+        {(!takeaway || otherBillsOnSameTable.length > 0) && (
+          <div className="px-5 py-2.5 border-b border-[#EAE4D9] bg-white flex flex-wrap gap-2">
+            {!takeaway && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTransferTarget(bill.table_id);
+                  setShowTransfer(true);
+                }}
+                className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5 text-[#9A4D1A]" />
+                <span>Transfer Table</span>
+              </button>
+            )}
 
-          {otherBillsOnSameTable.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowMerge(true)}
-              className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
-            >
-              <GitMerge className="w-3.5 h-3.5 text-[#9A4D1A]" />
-              <span>Merge Bills ({otherBillsOnSameTable.length} other)</span>
-            </button>
-          )}
-        </div>
+            {otherBillsOnSameTable.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowMerge(true)}
+                className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+              >
+                <GitMerge className="w-3.5 h-3.5 text-[#9A4D1A]" />
+                <span>Merge Bills ({otherBillsOnSameTable.length} other)</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
@@ -390,12 +506,12 @@ export function BillDetailDrawer({
             )}
           </div>
 
-          {/* Payment Method & Tax Totals */}
+          {/* Payment Method, Split Inputs, Dynamic UPI QR & Tax Totals */}
           <div className="rounded-xl border border-[#E7E2D8] bg-white p-4 space-y-4">
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <h4 className="text-sm font-bold text-[#1C1613]">Payment Mode</h4>
-              <div className="grid grid-cols-3 gap-2">
-                {(['UPI', 'CASH', 'CARD'] as PaymentMethod[]).map((mode) => (
+              <div className="grid grid-cols-4 gap-2">
+                {PAYMENT_MODES.map((mode) => (
                   <button
                     key={mode}
                     type="button"
@@ -403,7 +519,7 @@ export function BillDetailDrawer({
                     className={`min-h-[44px] rounded-xl text-xs font-bold border transition-colors ${
                       paymentMethod === mode
                         ? 'bg-[#9A4D1A] border-[#9A4D1A] text-white'
-                        : 'bg-[#FBF9F5] border-[#E2DACD] text-[#1C1613]'
+                        : 'bg-[#FBF9F5] border-[#E2DACD] text-[#1C1613] hover:bg-[#F3EFE8]'
                     }`}
                   >
                     {mode}
@@ -412,6 +528,142 @@ export function BillDetailDrawer({
               </div>
             </div>
 
+            {/* Split Payment Entry Controls */}
+            {paymentMethod === 'Split' && (
+              <div className="rounded-xl border border-[#E7E2D8] bg-[#FAF8F4] p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#1C1613]">
+                    Split Breakdown (Cash + UPI + Card)
+                  </span>
+                  <span className="font-mono text-xs font-semibold text-[#6E6359] tabular-nums">
+                    Target: ₹{previewTotals.total.toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  {(
+                    [
+                      {
+                        key: 'cash' as const,
+                        label: 'Cash (₹)',
+                        value: splitCashStr,
+                        setter: setSplitCashStr,
+                      },
+                      {
+                        key: 'upi' as const,
+                        label: 'UPI (₹)',
+                        value: splitUpiStr,
+                        setter: setSplitUpiStr,
+                      },
+                      {
+                        key: 'card' as const,
+                        label: 'Card (₹)',
+                        value: splitCardStr,
+                        setter: setSplitCardStr,
+                      },
+                    ] as const
+                  ).map((field) => (
+                    <div key={field.key} className="flex items-center gap-2">
+                      <label className="w-20 shrink-0 text-xs font-semibold text-[#1C1613]">
+                        {field.label}
+                      </label>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min={0}
+                        step="0.01"
+                        placeholder="0.00"
+                        value={field.value}
+                        onChange={(e) => field.setter(e.target.value)}
+                        className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-sm text-[#1C1613] tabular-nums outline-none focus:border-[#9A4D1A]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => fillRemainingFor(field.key)}
+                        className="min-h-[44px] px-2.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-[11px] font-semibold text-[#1C1613] whitespace-nowrap shrink-0"
+                      >
+                        Fill Remaining
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Live Remaining Balance Status */}
+                <div
+                  className={`rounded-xl px-3 py-2.5 border flex items-center justify-between gap-2 text-xs font-semibold ${
+                    parsedSplits.hasInvalidInput
+                      ? 'bg-rose-50 border-rose-200 text-[#B91C1C]'
+                      : parsedSplits.isBalanced
+                      ? 'bg-emerald-50 border-emerald-200 text-[#15803D]'
+                      : parsedSplits.remaining > 0
+                      ? 'bg-amber-50 border-amber-200 text-[#B45309]'
+                      : 'bg-rose-50 border-rose-200 text-[#B91C1C]'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    {parsedSplits.isValidToSettle ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>
+                      {parsedSplits.hasInvalidInput
+                        ? 'Enter valid non-negative amounts'
+                        : parsedSplits.isBalanced
+                        ? '₹0.00 remaining — Ready to settle'
+                        : parsedSplits.remaining > 0
+                        ? `₹${parsedSplits.remaining.toFixed(2)} short`
+                        : `₹${Math.abs(parsedSplits.remaining).toFixed(2)} over`}
+                    </span>
+                  </span>
+                  <span className="font-mono tabular-nums shrink-0">
+                    Entered: ₹{parsedSplits.sum.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Dynamic UPI Payment QR (0% Gateway Fee) */}
+            {shouldShowUpiSection &&
+              (upiConfigured ? (
+                <UpiQrCard
+                  upiId={cafe.settings.upiId!}
+                  payeeName={upiPayeeName}
+                  amount={upiQrAmount}
+                  billId={bill.bill_id}
+                  heading={
+                    paymentMethod === 'Split'
+                      ? 'Scan to Pay UPI Split via UPI'
+                      : 'Scan to Pay via UPI'
+                  }
+                  compact
+                />
+              ) : (
+                <div className="rounded-xl border border-dashed border-[#D8D0C3] bg-[#FAF8F4] px-3.5 py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <QrCode className="w-4 h-4 text-[#9A4D1A] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#1C1613]">
+                        Merchant UPI ID not configured
+                      </p>
+                      <p className="text-[11px] text-[#6E6359]">
+                        Add your UPI ID in Settings to display an instant dynamic payment QR here.
+                      </p>
+                    </div>
+                  </div>
+                  {onOpenUpiSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenUpiSettings}
+                      className="min-h-[38px] px-3 rounded-lg bg-[#1C1613] text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>Configure</span>
+                    </button>
+                  )}
+                </div>
+              ))}
+
             <div className="pt-3 border-t border-[#EAE4D9] space-y-1.5 text-xs text-[#6E6359]">
               <div className="flex justify-between">
                 <span>Subtotal</span>
@@ -419,6 +671,14 @@ export function BillDetailDrawer({
                   {formatINR(previewTotals.subtotal)}
                 </span>
               </div>
+              {previewTotals.parcel_charge > 0 && (
+                <div className="flex justify-between">
+                  <span>Parcel Packaging Charge</span>
+                  <span className="font-mono tabular-nums text-[#1C1613]">
+                    {formatINR(previewTotals.parcel_charge)}
+                  </span>
+                </div>
+              )}
               {previewTotals.discount_amount > 0 && (
                 <div className="flex justify-between text-[#15803D] font-medium">
                   <span>Discount</span>
@@ -482,13 +742,17 @@ export function BillDetailDrawer({
 
           <button
             type="button"
-            disabled={busy}
+            disabled={!canSettle}
             onClick={handleSettle}
-            className="w-full min-h-[50px] px-5 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white font-bold text-sm flex items-center justify-between transition-transform active:scale-[0.99]"
+            className="w-full min-h-[50px] px-5 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-sm flex items-center justify-between transition-transform active:scale-[0.99]"
           >
             <span className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4" />
-              <span>{busy ? 'Settling Bill...' : `Mark as Paid (${paymentMethod}) & Archive`}</span>
+              <span>
+                {busy
+                  ? 'Settling Bill...'
+                  : `Mark as Paid (${paymentMethod}) & Archive`}
+              </span>
             </span>
             <span className="font-mono tabular-nums">
               {formatINR(previewTotals.total)}

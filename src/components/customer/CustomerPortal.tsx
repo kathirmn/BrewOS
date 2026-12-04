@@ -6,19 +6,25 @@ import {
   ChefHat,
   ChevronDown,
   ChevronUp,
+  Clock,
   Coffee,
   Droplets,
+  ExternalLink,
   Minus,
   Plus,
+  QrCode,
   Receipt,
   Search,
   ShoppingBag,
   Sparkles,
+  Star,
   User,
   Utensils,
   X,
+  Zap,
 } from 'lucide-react';
 import { usePortalData } from '../../context/PortalDataProvider';
+import { CATEGORY_IMAGE_MAP } from '../../data/seedMenu';
 import {
   createServiceRequest,
   placeOrderAtomic,
@@ -27,10 +33,11 @@ import {
 } from '../../services/db';
 import {
   CartItem,
+  CategoryConfig,
   MenuItem,
   ServiceRequestType,
 } from '../../types/brewos';
-import { formatINR, roundMoney } from '../../utils/billing';
+import { formatINR, formatPaymentLabel, roundMoney } from '../../utils/billing';
 import {
   clearCachedCart,
   getCachedCart,
@@ -39,8 +46,17 @@ import {
   saveCachedCart,
   saveCachedCustomerProfile,
 } from '../../utils/customerCache';
+import {
+  CategoryEvaluation,
+  evaluateCategoryStatus,
+  formatDaysSummary,
+  getEffectiveItemPricing,
+  getResolvedCategories,
+} from '../../utils/menuSchedule';
+import { getEffectiveUpiPayeeName, isValidUpiId } from '../../utils/upi';
 import { DietaryMark } from '../shared/DietaryMark';
 import { ItemCustomizerSheet } from '../shared/ItemCustomizerSheet';
+import { UpiQrCard } from '../shared/UpiQrCard';
 
 interface CustomerPortalProps {
   tableId: string;
@@ -59,12 +75,14 @@ function CategoryPhotoBanner({
   count,
   imageUrl,
   collapsed,
+  evaluation,
   onToggle,
 }: {
   name: string;
   count: number;
   imageUrl: string;
   collapsed: boolean;
+  evaluation?: CategoryEvaluation;
   onToggle: () => void;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
@@ -89,15 +107,30 @@ function CategoryPhotoBanner({
       )}
 
       {/* Measured contrast scrim (>= 4.5:1 text legibility) */}
-      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/40 to-black/15" />
+      <div className="absolute inset-0 bg-gradient-to-t from-black/82 via-black/42 to-black/20" />
+
+      {evaluation?.isHappyHourActive && (
+        <div className="absolute top-2.5 left-3 right-3 flex items-center">
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#9A4D1A] text-white text-[11px] font-bold shadow-sm max-w-full truncate">
+            <Zap className="w-3 h-3 fill-amber-200 text-amber-200 shrink-0" />
+            <span className="truncate">
+              {evaluation.happyHourLabel} · {evaluation.happyHourDiscountPercent}% OFF
+              {evaluation.happyHourEndsText ? ` until ${evaluation.happyHourEndsText}` : ''}
+            </span>
+          </span>
+        </div>
+      )}
 
       <div className="absolute inset-x-0 bottom-0 px-4 py-3 flex items-end justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-lg sm:text-xl font-bold text-white leading-tight truncate">
             {name}
           </h2>
-          <p className="text-xs text-white/80 font-mono tabular-nums mt-0.5">
+          <p className="text-xs text-white/80 font-mono tabular-nums mt-0.5 truncate">
             {count} {count === 1 ? 'dish' : 'dishes'}
+            {evaluation?.hasSchedule && evaluation.isAvailable && evaluation.scheduleWindowText
+              ? ` · ${evaluation.scheduleWindowText}`
+              : ''}
           </p>
         </div>
         <span className="w-8 h-8 rounded-full bg-black/40 backdrop-blur-xs border border-white/20 text-white flex items-center justify-center shrink-0">
@@ -133,12 +166,20 @@ export function CustomerPortal({
   const [profileError, setProfileError] = useState('');
   const [showTablePicker, setShowTablePicker] = useState(false);
 
-  // Menu & Filtering
+  // Menu, Device-Clock Scheduling & Filtering
   const [searchQuery, setSearchQuery] = useState('');
   const [vegOnly, setVegOnly] = useState(false);
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
+  const [showScheduledAccordion, setShowScheduledAccordion] = useState(false);
   const [showMenuJumpSheet, setShowMenuJumpSheet] = useState(false);
   const [customizingItem, setCustomizingItem] = useState<MenuItem | null>(null);
+  const [nowClock, setNowClock] = useState<Date>(() => new Date());
+
+  // Re-evaluate schedules & Happy Hours every 60 seconds using device local clock (0 backend calls)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowClock(new Date()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Persistent Cart & Checkout
   const [cart, setCart] = useState<CartItem[]>(() => getCachedCart(tableId));
@@ -147,9 +188,12 @@ export function CustomerPortal({
   const [placingOrder, setPlacingOrder] = useState(false);
   const [orderError, setOrderError] = useState('');
 
-  // Service Requests feedback
+  // Service Requests, UPI Pay card & Paid Receipt accordion
   const [serviceToast, setServiceToast] = useState<string | null>(null);
   const [sendingService, setSendingService] = useState<ServiceRequestType | null>(null);
+  const [showTrackerUpiCard, setShowTrackerUpiCard] = useState(false);
+  const [showPaidReceipt, setShowPaidReceipt] = useState(false);
+  const paidAutoSwitchedBillRef = useRef<string | null>(null);
 
   const cafeReady = Boolean(cafe);
   const dailyPinEnabled = Boolean(cafe?.settings.dailyPinEnabled);
@@ -227,11 +271,19 @@ export function CustomerPortal({
     };
   }, [cafeReady, tableId, dailyPinEnabled, dailyPinCode, setMyBillId]);
 
-  // If the guest's active bill is marked PAID in real time, clear the stale table bill pointer
+  // When Admin settles the customer's active bill live, automatically transition them to the
+  // celebratory Thank You & Google Review screen and clear the saved active bill session token
   // while keeping their cached Name & Phone intact for immediate repeat ordering.
   useEffect(() => {
     if (myBill && myBill.status === 'PAID') {
       setSavedTableBillId(tableId, null);
+      if (paidAutoSwitchedBillRef.current !== myBill.bill_id) {
+        paidAutoSwitchedBillRef.current = myBill.bill_id;
+        setShowCartSheet(false);
+        setShowUpiConfirm(false);
+        setShowTrackerUpiCard(false);
+        setView('TRACKER');
+      }
     }
   }, [myBill, tableId]);
 
@@ -309,11 +361,26 @@ export function CustomerPortal({
   const handleStartFreshOrderAfterPaid = () => {
     setSavedTableBillId(tableId, null);
     setMyBillId(null);
+    setShowPaidReceipt(false);
+    paidAutoSwitchedBillRef.current = null;
     setView('MENU');
   };
 
-  // Menu Filtering & Grouping
+  // Menu Filtering, Category Ordering & Device-Clock Schedule Evaluation
   const menuItems = cafe?.menuItems ?? [];
+
+  const resolvedCategories = useMemo(
+    () => getResolvedCategories(cafe, CATEGORY_IMAGE_MAP),
+    [cafe]
+  );
+
+  const categoryByName = useMemo(() => {
+    const map = new Map<string, CategoryConfig>();
+    for (const c of resolvedCategories) {
+      map.set(c.name, c);
+    }
+    return map;
+  }, [resolvedCategories]);
 
   const filteredMenu = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -333,31 +400,58 @@ export function CustomerPortal({
   const groupedCategories = useMemo(() => {
     const map = new Map<
       string,
-      { name: string; menuGroup: 'LATEST' | 'ARCHIVE'; imageUrl: string; items: MenuItem[] }
+      {
+        name: string;
+        menuGroup: 'LATEST' | 'ARCHIVE';
+        imageUrl: string;
+        items: MenuItem[];
+        sortOrder: number;
+        config?: CategoryConfig;
+        evaluation: CategoryEvaluation;
+      }
     >();
     for (const item of filteredMenu) {
       const existing = map.get(item.category);
       if (existing) {
         existing.items.push(item);
       } else {
+        const cfg = categoryByName.get(item.category);
         map.set(item.category, {
           name: item.category,
           menuGroup: item.menuGroup,
-          imageUrl: item.imageUrl,
+          imageUrl: cfg?.bannerUrl || item.imageUrl,
           items: [item],
+          sortOrder: cfg?.sortOrder ?? 9999,
+          config: cfg,
+          evaluation: evaluateCategoryStatus(cfg, nowClock),
         });
       }
     }
-    return Array.from(map.values());
-  }, [filteredMenu]);
+    return Array.from(map.values()).sort((a, b) => a.sortOrder - b.sortOrder);
+  }, [filteredMenu, categoryByName, nowClock]);
 
-  const jumpCategoriesLatest = useMemo(
-    () => groupedCategories.filter((c) => c.menuGroup === 'LATEST'),
+  const activeCategories = useMemo(
+    () => groupedCategories.filter((c) => c.evaluation.isAvailable),
     [groupedCategories]
   );
-  const jumpCategoriesArchive = useMemo(
-    () => groupedCategories.filter((c) => c.menuGroup === 'ARCHIVE'),
+
+  const scheduledCategories = useMemo(
+    () => groupedCategories.filter((c) => !c.evaluation.isAvailable),
     [groupedCategories]
+  );
+
+  const activeDishesCount = useMemo(
+    () => activeCategories.reduce((sum, c) => sum + c.items.length, 0),
+    [activeCategories]
+  );
+
+  const jumpCategoriesLatest = useMemo(
+    () => activeCategories.filter((c) => c.menuGroup === 'LATEST'),
+    [activeCategories]
+  );
+  const jumpCategoriesArchive = useMemo(
+    () => activeCategories.filter((c) => c.menuGroup === 'ARCHIVE'),
+    [activeCategories]
   );
 
   const jumpToCategory = (categoryName: string) => {
@@ -365,6 +459,17 @@ export function CustomerPortal({
     setShowMenuJumpSheet(false);
     window.requestAnimationFrame(() => {
       const el = document.getElementById(slugifyCategory(categoryName));
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  };
+
+  const jumpToScheduledSection = () => {
+    setShowScheduledAccordion(true);
+    setShowMenuJumpSheet(false);
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById('scheduled-categories-section');
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
@@ -388,6 +493,8 @@ export function CustomerPortal({
   };
 
   const quickAddItem = (item: MenuItem) => {
+    const pricing = getEffectiveItemPricing(item, categoryByName, nowClock);
+    if (!pricing.isAvailable) return;
     if (item.modifierGroups.length > 0) {
       setCustomizingItem(item);
       return;
@@ -397,7 +504,9 @@ export function CustomerPortal({
       menuItem: item,
       quantity: 1,
       modifiers: [],
-      unitPrice: item.price,
+      unitPrice: pricing.effectivePrice,
+      originalUnitPrice: pricing.isDiscounted ? pricing.originalPrice : undefined,
+      promoLabel: pricing.promoLabel,
       effectiveDietary: item.dietary,
       note: '',
     });
@@ -423,14 +532,32 @@ export function CustomerPortal({
     const subtotal = roundMoney(
       cart.reduce((sum, c) => sum + c.unitPrice * c.quantity, 0)
     );
+    const promoSavings = roundMoney(
+      cart.reduce(
+        (sum, c) =>
+          sum +
+          Math.max(0, (c.originalUnitPrice ?? c.unitPrice) - c.unitPrice) *
+            c.quantity,
+        0
+      )
+    );
     const cgst = roundMoney(subtotal * 0.025);
     const sgst = roundMoney(subtotal * 0.025);
     const total = roundMoney(subtotal + cgst + sgst);
-    return { count, subtotal, cgst, sgst, total };
+    return { count, subtotal, promoSavings, cgst, sgst, total };
   }, [cart]);
 
   const upsellItems = useMemo(() => {
     const inCartIds = new Set(cart.map((c) => c.menuItem.id));
+    const isOrderable = (m: MenuItem) =>
+      m.inStock &&
+      !inCartIds.has(m.id) &&
+      getEffectiveItemPricing(m, categoryByName, nowClock).isAvailable;
+
+    // 1. Prioritize Owner-flagged Cart Upsells (toggled from Analytics → Pairing Finder)
+    const ownerFlagged = menuItems.filter((m) => m.isUpsell && isOrderable(m));
+
+    // 2. Complement with item-specific pairings & cafe defaults
     const suggestedIds = new Set<string>();
     for (const c of cart) {
       c.menuItem.upsellIds?.forEach((id) => suggestedIds.add(id));
@@ -444,10 +571,13 @@ export function CustomerPortal({
     ];
     defaults.forEach((id) => suggestedIds.add(id));
 
-    return menuItems
-      .filter((m) => m.inStock && suggestedIds.has(m.id) && !inCartIds.has(m.id))
-      .slice(0, 4);
-  }, [cart, menuItems]);
+    const ownerFlaggedIds = new Set(ownerFlagged.map((m) => m.id));
+    const contextual = menuItems.filter(
+      (m) => suggestedIds.has(m.id) && !ownerFlaggedIds.has(m.id) && isOrderable(m)
+    );
+
+    return [...ownerFlagged, ...contextual].slice(0, 5);
+  }, [cart, menuItems, categoryByName, nowClock]);
 
   const executeOrderPlacement = async (prepaidUpi: boolean) => {
     if (cart.length === 0 || !cafe) return;
@@ -644,9 +774,202 @@ export function CustomerPortal({
   // =========================================================================
   // VIEW 2: LIVE ORDER TRACKER (Resumes here automatically on reload if OPEN)
   // =========================================================================
+  // VIEW 2: LIVE ORDER TRACKER & CELEBRATORY PAID THANK YOU SCREEN
+  // =========================================================================
   if (view === 'TRACKER' && myBill) {
     const isPaid = myBill.status === 'PAID';
     const activeItems = myBill.items.filter((i) => !i.voided);
+    const reviewUrl = cafe.settings.googleReviewUrl?.trim() || '';
+    const hasReviewUrl =
+      reviewUrl.startsWith('https://') || reviewUrl.startsWith('http://');
+    const parcelCharge = roundMoney(Math.max(0, myBill.parcel_charge || 0));
+
+    // Celebratory Post-Payment "Thank You for Visiting!" Screen + Google Review Nudge
+    if (isPaid) {
+      return (
+        <div className="min-h-screen bg-[#F7F5F0] pb-16">
+          <header className="sticky top-0 z-30 bg-[#F7F5F0]/95 backdrop-blur-md border-b border-[#E7E2D8]">
+            <div className="max-w-xl mx-auto px-4 h-[52px] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h1 className="text-sm font-bold text-[#1C1613] truncate">
+                  {cafe.settings.cafeName}
+                </h1>
+                <p className="text-[11px] text-[#6E6359] truncate">
+                  {myBill.token_number
+                    ? `Takeaway ${myBill.token_number}`
+                    : `Table ${myBill.table_id}`}{' '}
+                  · <span className="font-mono">{myBill.bill_id}</span>
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#ECFDF5] border border-emerald-200 text-xs font-bold text-[#15803D] shrink-0">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>PAID</span>
+              </span>
+            </div>
+          </header>
+
+          <main className="max-w-xl mx-auto px-4 py-6 space-y-4">
+            {/* Hero Celebratory Confirmation Card */}
+            <section className="bg-white rounded-3xl border border-[#E7E2D8] p-6 text-center space-y-4 shadow-sm">
+              <div className="w-14 h-14 rounded-2xl bg-[#ECFDF5] border border-emerald-200 flex items-center justify-center mx-auto">
+                <CheckCircle2 className="w-8 h-8 text-[#15803D]" />
+              </div>
+
+              <div className="space-y-1">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#15803D] text-white text-xs font-bold tracking-wide">
+                  PAID · CONFIRMED
+                </span>
+                <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#1C1613] pt-1">
+                  Thank You for Visiting!
+                </h2>
+                <p className="text-sm text-[#6E6359]">
+                  We hope you loved your meal at{' '}
+                  <strong className="text-[#1C1613]">{cafe.settings.cafeName}</strong>,{' '}
+                  {myBill.customer_name.split(' ')[0] || 'Guest'}.
+                </p>
+              </div>
+
+              {/* Payment Summary Strip */}
+              <div className="rounded-2xl bg-[#FAF8F4] border border-[#EAE4D9] p-4 grid grid-cols-2 gap-3 text-left">
+                <div>
+                  <span className="block text-[11px] font-medium text-[#6E6359]">
+                    Final Paid Amount
+                  </span>
+                  <span className="font-mono text-xl font-bold text-[#1C1613] tabular-nums">
+                    {formatINR(myBill.total)}
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="block text-[11px] font-medium text-[#6E6359]">
+                    Payment Mode
+                  </span>
+                  <span className="text-xs sm:text-sm font-bold text-[#15803D] break-words">
+                    {formatPaymentLabel(myBill, 'compact') || 'Paid'}
+                  </span>
+                </div>
+                <div className="col-span-2 pt-2.5 border-t border-[#EAE4D9] flex items-center justify-between text-xs text-[#6E6359]">
+                  <span>
+                    {myBill.token_number
+                      ? `Token ${myBill.token_number}`
+                      : `Table ${myBill.table_id}`}
+                  </span>
+                  <span className="font-mono font-semibold text-[#1C1613]">
+                    Bill #{myBill.bill_id}
+                  </span>
+                </div>
+              </div>
+
+              {/* High-Conversion 1-Tap Google Review Nudge */}
+              {hasReviewUrl && (
+                <a
+                  href={reviewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full min-h-[54px] px-5 rounded-2xl bg-[#9A4D1A] hover:bg-[#7F3D13] active:scale-[0.99] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-md transition-transform"
+                >
+                  <Star className="w-5 h-5 fill-amber-300 text-amber-300 shrink-0" />
+                  <span>Loved it? Rate us on Google ⭐</span>
+                  <ExternalLink className="w-4 h-4 shrink-0 opacity-90" />
+                </a>
+              )}
+            </section>
+
+            {/* Expandable Paid Receipt Summary */}
+            <section className="bg-white rounded-2xl border border-[#E7E2D8] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowPaidReceipt((v) => !v)}
+                aria-expanded={showPaidReceipt}
+                className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F4] transition-colors"
+              >
+                <div className="flex items-center gap-2.5">
+                  <Receipt className="w-4 h-4 text-[#9A4D1A]" />
+                  <span className="text-sm font-bold text-[#1C1613]">
+                    View Paid Receipt ({activeItems.reduce((s, i) => s + i.quantity, 0)} items)
+                  </span>
+                </div>
+                {showPaidReceipt ? (
+                  <ChevronUp className="w-4 h-4 text-[#6E6359]" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-[#6E6359]" />
+                )}
+              </button>
+
+              {showPaidReceipt && (
+                <div className="px-4 pb-4 pt-2 border-t border-[#F0EBE2] space-y-2.5">
+                  <div className="space-y-1.5 text-sm">
+                    {activeItems.map((item) => (
+                      <div key={item.uid} className="flex justify-between gap-3">
+                        <span className="text-[#1C1613]">
+                          <span className="font-mono tabular-nums mr-1.5 text-[#6E6359]">
+                            {item.quantity}×
+                          </span>
+                          {item.name}
+                        </span>
+                        <span className="font-mono tabular-nums text-[#1C1613] shrink-0">
+                          {formatINR(item.unit_price * item.quantity)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="pt-2.5 border-t border-[#EAE4D9] space-y-1 text-xs text-[#6E6359]">
+                    <div className="flex justify-between">
+                      <span>Subtotal</span>
+                      <span className="font-mono tabular-nums">
+                        {formatINR(myBill.subtotal)}
+                      </span>
+                    </div>
+                    {parcelCharge > 0 && (
+                      <div className="flex justify-between">
+                        <span>Parcel Packaging Charge</span>
+                        <span className="font-mono tabular-nums">
+                          {formatINR(parcelCharge)}
+                        </span>
+                      </div>
+                    )}
+                    {myBill.discount_amount > 0 && (
+                      <div className="flex justify-between text-[#15803D]">
+                        <span>Discount</span>
+                        <span className="font-mono tabular-nums">
+                          -{formatINR(myBill.discount_amount)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between">
+                      <span>CGST (2.5%)</span>
+                      <span className="font-mono tabular-nums">
+                        {formatINR(myBill.cgst_amount)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>SGST (2.5%)</span>
+                      <span className="font-mono tabular-nums">
+                        {formatINR(myBill.sgst_amount)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-base font-bold text-[#1C1613] pt-2 border-t border-[#EAE4D9]">
+                      <span>Total Paid</span>
+                      <span className="font-mono tabular-nums">
+                        {formatINR(myBill.total)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Start a Fresh Order Button */}
+            <button
+              type="button"
+              onClick={handleStartFreshOrderAfterPaid}
+              className="w-full min-h-[50px] px-5 rounded-2xl bg-[#1C1613] hover:bg-[#322721] text-white text-sm font-bold transition-transform active:scale-[0.99]"
+            >
+              Start a Fresh Order
+            </button>
+          </main>
+        </div>
+      );
+    }
 
     return (
       <div className="min-h-screen bg-[#F7F5F0] pb-24">
@@ -661,15 +984,13 @@ export function CustomerPortal({
                 <span className="font-mono">{myBill.bill_id}</span>
               </p>
             </div>
-            {!isPaid && (
-              <button
-                type="button"
-                onClick={() => setView('MENU')}
-                className="min-h-[38px] px-3 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-semibold text-[#9A4D1A] whitespace-nowrap shrink-0"
-              >
-                View Menu
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setView('MENU')}
+              className="min-h-[38px] px-3 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-semibold text-[#9A4D1A] whitespace-nowrap shrink-0"
+            >
+              View Menu
+            </button>
           </div>
         </header>
 
@@ -685,67 +1006,94 @@ export function CustomerPortal({
           <div className="bg-white rounded-2xl border border-[#E7E2D8] p-4 sm:p-5">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-[#6E6359]">
-                  {isPaid ? 'Payment Complete' : 'Active Table Bill'}
-                </p>
+                <p className="text-xs font-medium text-[#6E6359]">Active Table Bill</p>
                 <h2 className="text-lg sm:text-xl font-bold text-[#1C1613] mt-0.5">
-                  {isPaid
-                    ? 'Thank you for dining with us!'
-                    : 'Your order is in progress'}
+                  Your order is in progress
                 </h2>
               </div>
               <div className="text-right shrink-0">
-                <span className="block text-[11px] text-[#6E6359]">
-                  {isPaid ? `Paid · ${myBill.payment_method || 'UPI'}` : 'Bill Total'}
-                </span>
+                <span className="block text-[11px] text-[#6E6359]">Bill Total</span>
                 <span className="font-mono text-xl font-bold text-[#1C1613] tabular-nums">
                   {formatINR(myBill.total)}
                 </span>
               </div>
             </div>
 
-            {isPaid ? (
-              <div className="mt-4 pt-4 border-t border-[#EAE4D9]">
-                <button
-                  type="button"
-                  onClick={handleStartFreshOrderAfterPaid}
-                  className="w-full min-h-[48px] rounded-xl bg-[#1C1613] hover:bg-[#322721] text-white text-sm font-semibold"
-                >
-                  Order Again (Open Menu)
-                </button>
-              </div>
-            ) : (
-              <div className="mt-4 pt-4 border-t border-[#EAE4D9] grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  disabled={sendingService !== null}
-                  onClick={() => handleServiceRequest('WATER', 'Water')}
-                  className="min-h-[44px] px-2 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] active:bg-[#F3EFE8] text-xs font-medium text-[#1C1613] flex items-center justify-center gap-1.5"
-                >
-                  <Droplets className="w-3.5 h-3.5 text-[#0369A1] shrink-0" />
-                  <span className="truncate">Water</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={sendingService !== null}
-                  onClick={() => handleServiceRequest('WAITER', 'Call Waiter')}
-                  className="min-h-[44px] px-2 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] active:bg-[#F3EFE8] text-xs font-medium text-[#1C1613] flex items-center justify-center gap-1.5"
-                >
-                  <BellRing className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
-                  <span className="truncate">Waiter</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={sendingService !== null}
-                  onClick={() => handleServiceRequest('BILL', 'Ask for Bill')}
-                  className="min-h-[44px] px-2 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] active:bg-[#F3EFE8] text-xs font-medium text-[#1C1613] flex items-center justify-center gap-1.5"
-                >
-                  <Receipt className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
-                  <span className="truncate">Bill</span>
-                </button>
-              </div>
-            )}
+            <div className="mt-4 pt-4 border-t border-[#EAE4D9] grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={sendingService !== null}
+                onClick={() => handleServiceRequest('WATER', 'Water')}
+                className="min-h-[44px] px-2 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] active:bg-[#F3EFE8] text-xs font-medium text-[#1C1613] flex items-center justify-center gap-1.5"
+              >
+                <Droplets className="w-3.5 h-3.5 text-[#0369A1] shrink-0" />
+                <span className="truncate">Water</span>
+              </button>
+              <button
+                type="button"
+                disabled={sendingService !== null}
+                onClick={() => handleServiceRequest('WAITER', 'Call Waiter')}
+                className="min-h-[44px] px-2 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] active:bg-[#F3EFE8] text-xs font-medium text-[#1C1613] flex items-center justify-center gap-1.5"
+              >
+                <BellRing className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
+                <span className="truncate">Waiter</span>
+              </button>
+              <button
+                type="button"
+                disabled={sendingService !== null}
+                onClick={() => handleServiceRequest('BILL', 'Ask for Bill')}
+                className="min-h-[44px] px-2 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] active:bg-[#F3EFE8] text-xs font-medium text-[#1C1613] flex items-center justify-center gap-1.5"
+              >
+                <Receipt className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                <span className="truncate">Bill</span>
+              </button>
+            </div>
           </div>
+
+          {/* Collapsible Dynamic UPI Payment Card (0% Gateway Fee — Customers never mark bill paid) */}
+          {isValidUpiId(cafe.settings.upiId) && myBill.total > 0 && (
+            <section className="bg-white rounded-2xl border border-[#E7E2D8] overflow-hidden shadow-xs">
+              <button
+                type="button"
+                onClick={() => setShowTrackerUpiCard((prev) => !prev)}
+                aria-expanded={showTrackerUpiCard}
+                className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F4] transition-colors"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] flex items-center justify-center shrink-0">
+                    <QrCode className="w-4 h-4 text-[#9A4D1A]" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-[#1C1613] truncate">
+                      Pay via UPI ({formatINR(myBill.total)})
+                    </p>
+                    <p className="text-[11px] text-[#6E6359] truncate">
+                      1-tap GPay / PhonePe / Paytm or tablemate QR scan
+                    </p>
+                  </div>
+                </div>
+                {showTrackerUpiCard ? (
+                  <ChevronUp className="w-4 h-4 text-[#6E6359] shrink-0" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-[#6E6359] shrink-0" />
+                )}
+              </button>
+
+              {showTrackerUpiCard && (
+                <div className="px-4 pb-4 pt-1 border-t border-[#F0EBE2]">
+                  <UpiQrCard
+                    upiId={cafe.settings.upiId!}
+                    payeeName={getEffectiveUpiPayeeName(cafe.settings)}
+                    amount={myBill.total}
+                    billId={myBill.bill_id}
+                    heading="Dynamic UPI Payment QR"
+                    showDeepLinkButton
+                    helperNote="After paying, show the UPI confirmation screen at the counter to close your bill."
+                  />
+                </div>
+              )}
+            </section>
+          )}
 
           {/* Live KOT Progress */}
           <section className="space-y-3">
@@ -872,6 +1220,12 @@ export function CustomerPortal({
                 <span>Subtotal</span>
                 <span className="font-mono tabular-nums">{formatINR(myBill.subtotal)}</span>
               </div>
+              {parcelCharge > 0 && (
+                <div className="flex justify-between">
+                  <span>Parcel Packaging Charge</span>
+                  <span className="font-mono tabular-nums">{formatINR(parcelCharge)}</span>
+                </div>
+              )}
               {myBill.discount_amount > 0 && (
                 <div className="flex justify-between text-[#15803D]">
                   <span>Discount</span>
@@ -897,20 +1251,18 @@ export function CustomerPortal({
         </main>
 
         {/* Sticky 1-Tap Order Add-Ons CTA */}
-        {!isPaid && (
-          <div className="fixed bottom-0 left-0 right-0 z-30 bg-[#F7F5F0]/95 backdrop-blur-md border-t border-[#E7E2D8] p-3">
-            <div className="max-w-3xl mx-auto">
-              <button
-                type="button"
-                onClick={() => setView('MENU')}
-                className="w-full min-h-[48px] rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md transition-transform active:scale-[0.98]"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Order Add-Ons (Same Bill)</span>
-              </button>
-            </div>
+        <div className="fixed bottom-0 left-0 right-0 z-30 bg-[#F7F5F0]/95 backdrop-blur-md border-t border-[#E7E2D8] p-3">
+          <div className="max-w-3xl mx-auto">
+            <button
+              type="button"
+              onClick={() => setView('MENU')}
+              className="w-full min-h-[48px] rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md transition-transform active:scale-[0.98]"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Order Add-Ons (Same Bill)</span>
+            </button>
           </div>
-        )}
+        </div>
       </div>
     );
   }
@@ -1019,7 +1371,7 @@ export function CustomerPortal({
 
       {/* Main Category Photo Banners + Compact Dish Rows */}
       <main className="max-w-4xl mx-auto px-3.5 py-4 space-y-5">
-        {groupedCategories.length === 0 ? (
+        {activeCategories.length === 0 && scheduledCategories.length === 0 ? (
           <div className="bg-white rounded-2xl border border-[#E7E2D8] p-8 text-center space-y-2.5">
             <Utensils className="w-7 h-7 text-[#8C8277] mx-auto" />
             <p className="text-base font-bold text-[#1C1613]">No matching dishes</p>
@@ -1038,122 +1390,227 @@ export function CustomerPortal({
             </button>
           </div>
         ) : (
-          groupedCategories.map((cat) => {
-            const isCollapsed = Boolean(collapsedCategories[cat.name]) && !searchQuery.trim();
-            return (
+          <>
+            {activeCategories.map((cat) => {
+              const isCollapsed = Boolean(collapsedCategories[cat.name]) && !searchQuery.trim();
+              return (
+                <section
+                  key={cat.name}
+                  id={slugifyCategory(cat.name)}
+                  className="scroll-mt-[112px] bg-white rounded-2xl border border-[#E7E2D8] overflow-hidden"
+                >
+                  <CategoryPhotoBanner
+                    name={cat.name}
+                    count={cat.items.length}
+                    imageUrl={cat.imageUrl}
+                    collapsed={isCollapsed}
+                    evaluation={cat.evaluation}
+                    onToggle={() =>
+                      setCollapsedCategories((prev) => ({
+                        ...prev,
+                        [cat.name]: !prev[cat.name],
+                      }))
+                    }
+                  />
+
+                  {!isCollapsed && (
+                    <div className="divide-y divide-[#F0EBE2] md:grid md:grid-cols-2 md:divide-y-0">
+                      {cat.items.map((item, idx) => {
+                        const qtyInCart = getItemCartCount(item.id);
+                        const hasMods = item.modifierGroups.length > 0;
+                        const firstEntry = cart.find((c) => c.menuItem.id === item.id);
+                        const pricing = getEffectiveItemPricing(item, categoryByName, nowClock);
+
+                        return (
+                          <article
+                            key={item.id}
+                            className={`px-3.5 py-3 flex items-center justify-between gap-3 md:border-b md:border-[#F0EBE2] ${
+                              idx % 2 === 0 ? 'md:border-r md:border-[#F0EBE2]' : ''
+                            } ${!item.inStock ? 'opacity-55 bg-[#FAF8F4]' : ''}`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <DietaryMark dietary={item.dietary} />
+                                <h3 className="text-[15px] font-semibold text-[#1C1613] leading-snug truncate">
+                                  {item.name}
+                                </h3>
+                                {item.popular && (
+                                  <span className="text-[11px] font-semibold text-[#9A4D1A] shrink-0">
+                                    · Popular
+                                  </span>
+                                )}
+                              </div>
+
+                              <p className="text-xs text-[#6E6359] mt-0.5 line-clamp-1">
+                                {item.description}
+                              </p>
+
+                              <div className="mt-1.5 flex items-center flex-wrap gap-1.5">
+                                {pricing.isDiscounted ? (
+                                  <>
+                                    <span className="font-mono text-xs text-[#8C8277] line-through tabular-nums">
+                                      {formatINR(pricing.originalPrice)}
+                                    </span>
+                                    <span className="font-mono text-sm font-bold text-[#9A4D1A] tabular-nums">
+                                      {formatINR(pricing.effectivePrice)}
+                                    </span>
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[#9A4D1A]">
+                                      -{pricing.discountPercent}%
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="font-mono text-sm font-bold text-[#1C1613] tabular-nums">
+                                    {formatINR(item.price)}
+                                  </span>
+                                )}
+                                {hasMods && (
+                                  <span className="text-[11px] text-[#8C8277]">
+                                    · Customisable
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="shrink-0">
+                              {!item.inStock ? (
+                                <span className="min-h-[38px] w-[88px] inline-flex items-center justify-center rounded-xl bg-[#EAE4D9] text-[11px] font-semibold text-[#6E6359]">
+                                  Sold Out
+                                </span>
+                              ) : qtyInCart === 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => quickAddItem(item)}
+                                  className="min-h-[42px] w-[88px] rounded-xl border border-[#9A4D1A] bg-[#FAF3EC] active:bg-[#9A4D1A] hover:bg-[#9A4D1A] text-[#9A4D1A] hover:text-white active:text-white font-bold text-xs transition-colors"
+                                >
+                                  ADD
+                                </button>
+                              ) : (
+                                <div className="min-h-[42px] w-[88px] rounded-xl bg-[#1C1613] text-white flex items-center justify-between px-1">
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove one ${item.name}`}
+                                    onClick={() =>
+                                      firstEntry && updateCartQty(firstEntry.cartKey, -1)
+                                    }
+                                    className="w-7 h-9 flex items-center justify-center"
+                                  >
+                                    <Minus className="w-3.5 h-3.5" />
+                                  </button>
+                                  <span className="font-mono text-xs font-bold tabular-nums">
+                                    {qtyInCart}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Add one more ${item.name}`}
+                                    onClick={() =>
+                                      hasMods
+                                        ? setCustomizingItem(item)
+                                        : firstEntry &&
+                                          updateCartQty(firstEntry.cartKey, 1)
+                                    }
+                                    className="w-7 h-9 flex items-center justify-center"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+
+            {/* Collapsed Out-of-Hours Footer Accordion (Scheduled for later today) */}
+            {scheduledCategories.length > 0 && (
               <section
-                key={cat.name}
-                id={slugifyCategory(cat.name)}
+                id="scheduled-categories-section"
                 className="scroll-mt-[112px] bg-white rounded-2xl border border-[#E7E2D8] overflow-hidden"
               >
-                <CategoryPhotoBanner
-                  name={cat.name}
-                  count={cat.items.length}
-                  imageUrl={cat.imageUrl}
-                  collapsed={isCollapsed}
-                  onToggle={() =>
-                    setCollapsedCategories((prev) => ({
-                      ...prev,
-                      [cat.name]: !prev[cat.name],
-                    }))
-                  }
-                />
+                <button
+                  type="button"
+                  onClick={() => setShowScheduledAccordion((prev) => !prev)}
+                  aria-expanded={showScheduledAccordion}
+                  className="w-full min-h-[54px] px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F4] transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-[#F3EFE8] border border-[#E2DACD] flex items-center justify-center shrink-0">
+                      <Clock className="w-4 h-4 text-[#6E6359]" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-[#1C1613] truncate">
+                        Scheduled for later today ({scheduledCategories.length}{' '}
+                        {scheduledCategories.length === 1 ? 'category' : 'categories'})
+                      </p>
+                      <p className="text-xs text-[#6E6359] truncate">
+                        Tap to preview upcoming menu hours
+                      </p>
+                    </div>
+                  </div>
+                  {showScheduledAccordion ? (
+                    <ChevronUp className="w-4 h-4 text-[#6E6359] shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-[#6E6359] shrink-0" />
+                  )}
+                </button>
 
-                {!isCollapsed && (
-                  <div className="divide-y divide-[#F0EBE2] md:grid md:grid-cols-2 md:divide-y-0">
-                    {cat.items.map((item, idx) => {
-                      const qtyInCart = getItemCartCount(item.id);
-                      const hasMods = item.modifierGroups.length > 0;
-                      const firstEntry = cart.find((c) => c.menuItem.id === item.id);
-
-                      return (
-                        <article
-                          key={item.id}
-                          className={`px-3.5 py-3 flex items-center justify-between gap-3 md:border-b md:border-[#F0EBE2] ${
-                            idx % 2 === 0 ? 'md:border-r md:border-[#F0EBE2]' : ''
-                          } ${!item.inStock ? 'opacity-55 bg-[#FAF8F4]' : ''}`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <DietaryMark dietary={item.dietary} />
-                              <h3 className="text-[15px] font-semibold text-[#1C1613] leading-snug truncate">
-                                {item.name}
-                              </h3>
-                              {item.popular && (
-                                <span className="text-[11px] font-semibold text-[#9A4D1A] shrink-0">
-                                  · Popular
-                                </span>
-                              )}
-                            </div>
-
-                            <p className="text-xs text-[#6E6359] mt-0.5 line-clamp-1">
-                              {item.description}
+                {showScheduledAccordion && (
+                  <div className="border-t border-[#EAE4D9] divide-y divide-[#EAE4D9]">
+                    {scheduledCategories.map((cat) => (
+                      <div key={cat.name} className="bg-[#FAF8F4]">
+                        <div className="px-4 py-3 flex items-center justify-between gap-2 border-b border-[#EFEAE0]">
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-bold text-[#1C1613] truncate">
+                              {cat.name}
+                            </h3>
+                            <p className="text-xs text-[#6E6359] mt-0.5">
+                              Available {cat.evaluation.scheduleWindowText}
+                              {cat.config?.schedule?.days
+                                ? ` · ${formatDaysSummary(cat.config.schedule.days)}`
+                                : ''}
                             </p>
-
-                            <div className="mt-1.5 flex items-center gap-1.5">
-                              <span className="font-mono text-sm font-bold text-[#1C1613] tabular-nums">
-                                {formatINR(item.price)}
-                              </span>
-                              {hasMods && (
-                                <span className="text-[11px] text-[#8C8277]">
-                                  · Customisable
-                                </span>
-                              )}
-                            </div>
                           </div>
-
-                          <div className="shrink-0">
-                            {!item.inStock ? (
-                              <span className="min-h-[38px] w-[88px] inline-flex items-center justify-center rounded-xl bg-[#EAE4D9] text-[11px] font-semibold text-[#6E6359]">
-                                Sold Out
-                              </span>
-                            ) : qtyInCart === 0 ? (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-[#EAE4D9] text-[#6E6359] shrink-0">
+                            {cat.items.length} {cat.items.length === 1 ? 'dish' : 'dishes'}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-[#EFEAE0]">
+                          {cat.items.map((item) => (
+                            <div
+                              key={item.id}
+                              className="px-4 py-2.5 flex items-center justify-between gap-3 opacity-70"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <DietaryMark dietary={item.dietary} />
+                                  <p className="text-sm font-semibold text-[#1C1613] truncate">
+                                    {item.name}
+                                  </p>
+                                </div>
+                                <p className="font-mono text-xs text-[#6E6359] mt-0.5 tabular-nums">
+                                  {formatINR(item.price)}
+                                </p>
+                              </div>
                               <button
                                 type="button"
-                                onClick={() => quickAddItem(item)}
-                                className="min-h-[42px] w-[88px] rounded-xl border border-[#9A4D1A] bg-[#FAF3EC] active:bg-[#9A4D1A] hover:bg-[#9A4D1A] text-[#9A4D1A] hover:text-white active:text-white font-bold text-xs transition-colors"
+                                disabled
+                                className="min-h-[36px] px-2.5 rounded-xl bg-[#EAE4D9] text-[11px] font-semibold text-[#6E6359] cursor-not-allowed shrink-0"
                               >
-                                ADD
+                                Unavailable now
                               </button>
-                            ) : (
-                              <div className="min-h-[42px] w-[88px] rounded-xl bg-[#1C1613] text-white flex items-center justify-between px-1">
-                                <button
-                                  type="button"
-                                  aria-label={`Remove one ${item.name}`}
-                                  onClick={() =>
-                                    firstEntry && updateCartQty(firstEntry.cartKey, -1)
-                                  }
-                                  className="w-7 h-9 flex items-center justify-center"
-                                >
-                                  <Minus className="w-3.5 h-3.5" />
-                                </button>
-                                <span className="font-mono text-xs font-bold tabular-nums">
-                                  {qtyInCart}
-                                </span>
-                                <button
-                                  type="button"
-                                  aria-label={`Add one more ${item.name}`}
-                                  onClick={() =>
-                                    hasMods
-                                      ? setCustomizingItem(item)
-                                      : firstEntry &&
-                                        updateCartQty(firstEntry.cartKey, 1)
-                                  }
-                                  className="w-7 h-9 flex items-center justify-center"
-                                >
-                                  <Plus className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </article>
-                      );
-                    })}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </section>
-            );
-          })
+            )}
+          </>
         )}
       </main>
 
@@ -1212,7 +1669,8 @@ export function CustomerPortal({
               <div>
                 <h3 className="text-base font-bold text-[#1C1613]">Browse Menu</h3>
                 <p className="text-xs text-[#6E6359] tabular-nums">
-                  {groupedCategories.length} categories · {filteredMenu.length} dishes
+                  {activeCategories.length} orderable{' '}
+                  {activeCategories.length === 1 ? 'category' : 'categories'} · {activeDishesCount} dishes
                 </p>
               </div>
               <button
@@ -1236,10 +1694,18 @@ export function CustomerPortal({
                       key={c.name}
                       type="button"
                       onClick={() => jumpToCategory(c.name)}
-                      className="w-full min-h-[44px] px-3 rounded-xl hover:bg-[#F7F5F0] active:bg-[#FAF3EC] flex items-center justify-between text-sm text-[#1C1613]"
+                      className="w-full min-h-[44px] px-3 rounded-xl hover:bg-[#F7F5F0] active:bg-[#FAF3EC] flex items-center justify-between gap-2 text-sm text-[#1C1613]"
                     >
-                      <span className="font-medium truncate">{c.name}</span>
-                      <span className="font-mono text-xs text-[#6E6359] tabular-nums">
+                      <span className="font-medium truncate flex items-center gap-1.5 min-w-0">
+                        <span className="truncate">{c.name}</span>
+                        {c.evaluation.isHappyHourActive && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[10px] font-bold text-[#9A4D1A] shrink-0">
+                            <Zap className="w-2.5 h-2.5" />
+                            {c.evaluation.happyHourDiscountPercent}% OFF
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-mono text-xs text-[#6E6359] tabular-nums shrink-0">
                         {c.items.length}
                       </span>
                     </button>
@@ -1257,14 +1723,40 @@ export function CustomerPortal({
                       key={c.name}
                       type="button"
                       onClick={() => jumpToCategory(c.name)}
-                      className="w-full min-h-[44px] px-3 rounded-xl hover:bg-[#F7F5F0] active:bg-[#FAF3EC] flex items-center justify-between text-sm text-[#1C1613]"
+                      className="w-full min-h-[44px] px-3 rounded-xl hover:bg-[#F7F5F0] active:bg-[#FAF3EC] flex items-center justify-between gap-2 text-sm text-[#1C1613]"
                     >
-                      <span className="font-medium truncate">{c.name}</span>
-                      <span className="font-mono text-xs text-[#6E6359] tabular-nums">
+                      <span className="font-medium truncate flex items-center gap-1.5 min-w-0">
+                        <span className="truncate">{c.name}</span>
+                        {c.evaluation.isHappyHourActive && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[10px] font-bold text-[#9A4D1A] shrink-0">
+                            <Zap className="w-2.5 h-2.5" />
+                            {c.evaluation.happyHourDiscountPercent}% OFF
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-mono text-xs text-[#6E6359] tabular-nums shrink-0">
                         {c.items.length}
                       </span>
                     </button>
                   ))}
+                </div>
+              )}
+
+              {scheduledCategories.length > 0 && (
+                <div className="pt-2 border-t border-[#EAE4D9]">
+                  <button
+                    type="button"
+                    onClick={jumpToScheduledSection}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#FAF8F4] hover:bg-[#F3EFE8] flex items-center justify-between gap-2 text-xs text-[#6E6359]"
+                  >
+                    <span className="flex items-center gap-1.5 font-semibold">
+                      <Clock className="w-3.5 h-3.5" />
+                      Scheduled for later today
+                    </span>
+                    <span className="font-mono font-bold tabular-nums">
+                      {scheduledCategories.length}
+                    </span>
+                  </button>
                 </div>
               )}
             </div>
@@ -1380,13 +1872,18 @@ export function CustomerPortal({
       )}
 
       {/* Customization Bottom Sheet */}
-      {customizingItem && (
-        <ItemCustomizerSheet
-          item={customizingItem}
-          onClose={() => setCustomizingItem(null)}
-          onConfirm={addToCart}
-        />
-      )}
+      {customizingItem && (() => {
+        const pricing = getEffectiveItemPricing(customizingItem, categoryByName, nowClock);
+        return (
+          <ItemCustomizerSheet
+            item={customizingItem}
+            effectiveBasePrice={pricing.effectivePrice}
+            promoLabel={pricing.promoLabel}
+            onClose={() => setCustomizingItem(null)}
+            onConfirm={addToCart}
+          />
+        );
+      })()}
 
       {/* Cart & Checkout Bottom Sheet */}
       {showCartSheet && (
@@ -1441,14 +1938,26 @@ export function CustomerPortal({
                           {ci.modifiers.map((m) => m.optionLabel).join(' · ')}
                         </p>
                       )}
+                      {ci.promoLabel && (
+                        <p className="text-[11px] font-semibold text-[#9A4D1A] mt-0.5">
+                          ⚡ {ci.promoLabel}
+                        </p>
+                      )}
                       {ci.note && (
                         <p className="text-xs italic text-[#9A4D1A] mt-0.5">
                           Note: {ci.note}
                         </p>
                       )}
-                      <p className="font-mono text-xs font-semibold text-[#1C1613] mt-1 tabular-nums">
-                        {formatINR(ci.unitPrice * ci.quantity)}
-                      </p>
+                      <div className="flex items-center gap-1.5 mt-1">
+                        {ci.originalUnitPrice && ci.originalUnitPrice > ci.unitPrice && (
+                          <span className="font-mono text-[11px] text-[#8C8277] line-through tabular-nums">
+                            {formatINR(ci.originalUnitPrice * ci.quantity)}
+                          </span>
+                        )}
+                        <p className="font-mono text-xs font-semibold text-[#1C1613] tabular-nums">
+                          {formatINR(ci.unitPrice * ci.quantity)}
+                        </p>
+                      </div>
                     </div>
 
                     <div className="flex items-center rounded-xl border border-[#E2DACD] bg-[#FBF9F5] shrink-0">
@@ -1483,36 +1992,60 @@ export function CustomerPortal({
                     <span>Pairs well with</span>
                   </div>
                   <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
-                    {upsellItems.map((up) => (
-                      <div
-                        key={up.id}
-                        className="w-44 shrink-0 rounded-xl border border-[#E7E2D8] bg-[#FBF9F5] p-2.5 flex flex-col justify-between gap-2"
-                      >
-                        <div>
-                          <div className="flex items-center gap-1.5">
-                            <DietaryMark dietary={up.dietary} />
-                            <p className="text-xs font-semibold text-[#1C1613] truncate">
-                              {up.name}
-                            </p>
-                          </div>
-                          <p className="font-mono text-xs text-[#6E6359] mt-1 tabular-nums">
-                            {formatINR(up.price)}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => quickAddItem(up)}
-                          className="min-h-[36px] w-full rounded-lg border border-[#9A4D1A] text-[#9A4D1A] hover:bg-[#9A4D1A] hover:text-white text-xs font-semibold transition-colors"
+                    {upsellItems.map((up) => {
+                      const upPricing = getEffectiveItemPricing(up, categoryByName, nowClock);
+                      return (
+                        <div
+                          key={up.id}
+                          className="w-44 shrink-0 rounded-xl border border-[#E7E2D8] bg-[#FBF9F5] p-2.5 flex flex-col justify-between gap-2"
                         >
-                          + Add
-                        </button>
-                      </div>
-                    ))}
+                          <div>
+                            <div className="flex items-center gap-1.5">
+                              <DietaryMark dietary={up.dietary} />
+                              <p className="text-xs font-semibold text-[#1C1613] truncate">
+                                {up.name}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5 mt-1">
+                              {upPricing.isDiscounted ? (
+                                <>
+                                  <span className="font-mono text-[11px] text-[#8C8277] line-through tabular-nums">
+                                    {formatINR(upPricing.originalPrice)}
+                                  </span>
+                                  <span className="font-mono text-xs font-bold text-[#9A4D1A] tabular-nums">
+                                    {formatINR(upPricing.effectivePrice)}
+                                  </span>
+                                </>
+                              ) : (
+                                <p className="font-mono text-xs text-[#6E6359] tabular-nums">
+                                  {formatINR(up.price)}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => quickAddItem(up)}
+                            className="min-h-[36px] w-full rounded-lg border border-[#9A4D1A] text-[#9A4D1A] hover:bg-[#9A4D1A] hover:text-white text-xs font-semibold transition-colors"
+                          >
+                            + Add
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
               <div className="rounded-xl bg-[#F7F5F0] border border-[#EAE4D9] p-4 space-y-1.5 text-xs text-[#6E6359]">
+                {cartSummary.promoSavings > 0 && (
+                  <div className="flex justify-between text-[#15803D] font-semibold">
+                    <span>Happy Hour Savings</span>
+                    <span className="font-mono tabular-nums">
+                      -{formatINR(cartSummary.promoSavings)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span>Item Subtotal</span>
                   <span className="font-mono tabular-nums text-[#1C1613]">
