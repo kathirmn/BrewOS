@@ -4,10 +4,12 @@ import {
   BillItem,
   BillSource,
   CafeDoc,
+  CafePrivateDoc,
   CustomerProfileDoc,
   DailySummaryDoc,
   DietaryTag,
   DiscountType,
+  ExpenseDoc,
   KOT,
   MenuGroup,
   MenuItem,
@@ -22,6 +24,7 @@ import {
 import { computeBillTotals, getLocalDateKey, roundMoney } from '../utils/billing';
 import {
   applyBillToDailySummary,
+  applyExpenseToDailySummary,
   applyVoidToDailySummary,
   createEmptyDailySummary,
   DEFAULT_MISSING_REGULAR_WHATSAPP_TEMPLATE,
@@ -30,6 +33,8 @@ import {
   getLocalMonthKey,
   normalize10DigitPhone,
 } from '../utils/analytics';
+import { formatInvoiceNumber, getIndianFinancialYearKey } from '../utils/taxMath';
+import { DEFAULT_BRAND_ACCENT } from '../utils/brandTheme';
 import { buildCategoriesFromMenuItems } from '../utils/menuSchedule';
 
 export const MENU_IMAGES = {
@@ -904,6 +909,7 @@ export function buildDefaultTables(count = 8): TableInfo[] {
     label: `Table ${idx + 1}`,
     seats: idx % 3 === 0 ? 6 : 4,
     active: true,
+    zone: idx < 5 ? 'Indoor' : 'Patio',
   }));
 }
 
@@ -914,6 +920,7 @@ export function createInitialCafeDoc(): CafeDoc {
     settings: {
       cafeName: 'BrewOS Kitchen & Roastery',
       tagline: 'Craft Coffee · Malabar Kitchen · Wok & Grill',
+      logoUrl: '',
       address: '42 MG Road, Indiranagar, Bengaluru 560038',
       phone: '+91 98450 22190',
       gstin: '29AABCB4120F1Z5',
@@ -928,6 +935,19 @@ export function createInitialCafeDoc(): CafeDoc {
       dailyPinEnabled: false,
       dailyPin: '4829',
       ownerPin: '1234',
+      cashierPin: '',
+      staffAuth: {
+        authVersion: 1,
+      },
+      onlineTakeawayEnabled: true,
+      onlineTakeawayApprovalMode: 'ADMIN_APPROVAL',
+      storePhone: '+91 98450 22190',
+      googleMapsUrl: '',
+      defaultBaristaPrepMins: 6,
+      defaultKitchenPrepMins: 12,
+      taxMode: 'EXCLUSIVE',
+      gstRatePercent: 5,
+      brandAccentColor: DEFAULT_BRAND_ACCENT,
       paymentMode: 'PAY_AT_COUNTER',
       receiptWidth: '80mm',
     },
@@ -942,12 +962,19 @@ export function createInitialCafeDoc(): CafeDoc {
 
 export interface LocalStoreSnapshot {
   cafe: CafeDoc;
+  cafePrivate?: CafePrivateDoc;
   bills: Bill[];
   kots: KOT[];
   serviceRequests: ServiceRequest[];
   auditLogs: AuditLog[];
+  expenses?: ExpenseDoc[];
   dailySummaries: Record<string, DailySummaryDoc>;
   customers: Record<string, CustomerProfileDoc>;
+  lastBillNumber?: number;
+  takeawayTokenDate?: string;
+  lastTakeawayToken?: number;
+  invoiceFy?: string;
+  lastInvoiceNumber?: number;
 }
 
 export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
@@ -992,6 +1019,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
   const t1 = computeBillTotals(bill1Items, 'NONE', 0);
   const openBill1: Bill = {
     bill_id: 'BOS-1001',
+    display_number: '#1001',
     cafe_id: 'default_cafe',
     table_id: 'T4',
     customer_name: 'Aarav Menon',
@@ -1043,6 +1071,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
   const t2 = computeBillTotals(bill2Items, 'NONE', 0);
   const openBill2: Bill = {
     bill_id: 'BOS-1002',
+    display_number: '#1002',
     cafe_id: 'default_cafe',
     table_id: 'T4',
     customer_name: 'Meera Nair',
@@ -1094,6 +1123,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
   const t3 = computeBillTotals(bill3Items, 'NONE', 0);
   const openBill3: Bill = {
     bill_id: 'BOS-1003',
+    display_number: '#1003',
     cafe_id: 'default_cafe',
     table_id: 'T2',
     customer_name: 'Rohan Kulkarni',
@@ -1114,6 +1144,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     {
       kot_id: 'KOT-101',
       bill_id: 'BOS-1001',
+      display_number: '#1001',
       table_id: 'T4',
       customer_name: 'Aarav Menon',
       is_addon: false,
@@ -1138,6 +1169,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     {
       kot_id: 'KOT-102',
       bill_id: 'BOS-1001',
+      display_number: '#1001',
       table_id: 'T4',
       customer_name: 'Aarav Menon',
       is_addon: false,
@@ -1162,6 +1194,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     {
       kot_id: 'KOT-103',
       bill_id: 'BOS-1002',
+      display_number: '#1002',
       table_id: 'T4',
       customer_name: 'Meera Nair',
       is_addon: false,
@@ -1186,6 +1219,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     {
       kot_id: 'KOT-105',
       bill_id: 'BOS-1003',
+      display_number: '#1003',
       table_id: 'T2',
       customer_name: 'Rohan Kulkarni',
       is_addon: false,
@@ -1210,6 +1244,7 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     {
       kot_id: 'KOT-106',
       bill_id: 'BOS-1003',
+      display_number: '#1003',
       table_id: 'T2',
       customer_name: 'Rohan Kulkarni',
       is_addon: true,
@@ -1247,15 +1282,53 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
 
   // Build complete 7-day realistic fake order dataset (today + past 6 days)
   const demo = buildSevenDayDemoDataset(cafe.menuItems);
+  const todayKey = getLocalDateKey();
+  const sampleExpenses: ExpenseDoc[] = [
+    {
+      id: 'EXP-DEMO-1',
+      date: todayKey,
+      amount: 320,
+      category: 'Milk & Dairy',
+      payment_mode: 'Cash',
+      note: 'Morning full-cream milk crates',
+      recorded_by: 'Cashier',
+      created_at: now - 140 * min,
+    },
+    {
+      id: 'EXP-DEMO-2',
+      date: todayKey,
+      amount: 180,
+      category: 'Packaging',
+      payment_mode: 'Cash',
+      note: 'Kraft takeaway bags & lids',
+      recorded_by: 'Cashier',
+      created_at: now - 65 * min,
+    },
+  ];
+  const todaySummary =
+    demo.dailySummaries[todayKey] ||
+    (demo.dailySummaries[todayKey] = createEmptyDailySummary(todayKey));
+  sampleExpenses.forEach((exp) => applyExpenseToDailySummary(todaySummary, exp, 1));
 
   return {
     cafe,
+    cafePrivate: {
+      staffAuth: { authVersion: 1 },
+      ownerWhatsappNumber: '',
+      updated_at: now,
+    },
     bills: [openBill1, openBill2, openBill3, ...demo.bills],
     kots,
     serviceRequests,
     auditLogs: demo.auditLogs,
+    expenses: sampleExpenses,
     dailySummaries: demo.dailySummaries,
     customers: demo.customers,
+    lastBillNumber: 1003,
+    takeawayTokenDate: todayKey,
+    lastTakeawayToken: 100,
+    invoiceFy: getIndianFinancialYearKey(now),
+    lastInvoiceNumber: demo.bills.length,
   };
 }
 
@@ -1487,6 +1560,7 @@ export function buildSevenDayDemoDataset(menuItemsInput?: MenuItem[]): SevenDayD
 
       bills.push({
         bill_id: billId,
+        invoice_number: formatInvoiceNumber(getIndianFinancialYearKey(paidAt), globalBillSeq),
         cafe_id: 'default_cafe',
         table_id: tableId,
         order_type: orderType,
@@ -1494,7 +1568,11 @@ export function buildSevenDayDemoDataset(menuItemsInput?: MenuItem[]): SevenDayD
         customer_name: guest.name,
         customer_phone: guest.phone,
         session_token: `demo_sess_${absOffset}_${idxInDay}`,
-        source: isTakeaway ? 'ADMIN_POS' : sources[globalBillSeq % sources.length],
+        source: isTakeaway
+          ? globalBillSeq % 2 === 0
+            ? 'ONLINE_TAKEAWAY'
+            : 'ADMIN_POS'
+          : sources[globalBillSeq % sources.length],
         status: 'PAID',
         items,
         discount_type: discountType,

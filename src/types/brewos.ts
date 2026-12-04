@@ -4,9 +4,11 @@ export type DietaryTag = 'VEG' | 'NON_VEG' | 'EGG';
 export type Station = 'BARISTA' | 'KITCHEN';
 export type MenuGroup = 'LATEST' | 'ARCHIVE';
 
-export type BillSource = 'QR' | 'ORDER_PORTAL' | 'ADMIN_POS';
-export type BillStatus = 'OPEN' | 'PAID';
+export type BillSource = 'QR' | 'ORDER_PORTAL' | 'ADMIN_POS' | 'ONLINE_TAKEAWAY';
+export type BillStatus = 'OPEN' | 'PAID' | 'PENDING_APPROVAL' | 'CANCELLED';
 export type OrderType = 'DINE_IN' | 'TAKEAWAY';
+export type OnlineTakeawayApprovalMode = 'ADMIN_APPROVAL' | 'AUTO_KITCHEN';
+export type PickupTimeOption = 'ASAP (~15m)' | 'In 30 mins' | 'In 45 mins';
 export type ParcelChargeMode = 'NONE' | 'FLAT' | 'PER_ITEM';
 export type CanonicalPaymentMethod = 'UPI' | 'Cash' | 'Card' | 'Split';
 export type PaymentMethod = CanonicalPaymentMethod | 'CASH' | 'CARD' | 'SPLIT';
@@ -22,6 +24,47 @@ export interface PaymentSplits {
 export type KOTStatus = 'PENDING' | 'PREPARING' | 'FINISHED';
 export type ServiceRequestType = 'WATER' | 'WAITER' | 'BILL';
 export type AdminRole = 'CASHIER' | 'OWNER';
+export type StaffRole = 'OWNER' | 'CASHIER' | 'ORDER';
+export type TaxMode = 'EXCLUSIVE' | 'INCLUSIVE' | 'NONE';
+export type ExpenseCategory =
+  | 'Milk & Dairy'
+  | 'Groceries & Ice'
+  | 'Packaging'
+  | 'Staff Advance'
+  | 'Utilities'
+  | 'Other';
+export type ExpensePaymentMode = 'Cash' | 'UPI';
+
+export interface StaffAuthConfig {
+  ownerPinHash?: string;
+  cashierPinHash?: string;
+  orderPinHash?: string;
+  authVersion: number;
+  updatedAt?: number;
+}
+
+export interface CafePrivateDoc {
+  staffAuth?: StaffAuthConfig;
+  ownerWhatsappNumber?: string;
+  updated_at?: number;
+}
+
+export interface ExpenseDoc {
+  id: string;
+  date: string; // "YYYY-MM-DD" local
+  amount: number;
+  category: ExpenseCategory;
+  payment_mode: ExpensePaymentMode;
+  note: string;
+  recorded_by: 'Cashier' | 'Owner';
+  created_at: number;
+}
+
+export interface SyncHealthState {
+  online: boolean;
+  fromCache: boolean;
+  hasPendingWrites: boolean;
+}
 
 export interface ModifierOption {
   id: string;
@@ -53,6 +96,8 @@ export interface MenuItem {
   upsellIds?: string[];
   isUpsell?: boolean;
   popular?: boolean;
+  isFeatured?: boolean;
+  taxExempt?: boolean;
 }
 
 export interface CategorySchedule {
@@ -85,11 +130,13 @@ export interface TableInfo {
   label: string; // e.g., "Table 1"
   seats: number;
   active: boolean;
+  zone?: string; // Optional seating zone, e.g., "Indoor", "Patio", "Balcony"
 }
 
 export interface CafeSettings {
   cafeName: string;
   tagline: string;
+  logoUrl?: string;
   address: string;
   phone: string;
   gstin: string;
@@ -104,6 +151,17 @@ export interface CafeSettings {
   dailyPinEnabled: boolean;
   dailyPin: string;
   ownerPin: string;
+  cashierPin?: string;
+  staffAuth?: StaffAuthConfig;
+  onlineTakeawayEnabled?: boolean;
+  onlineTakeawayApprovalMode?: OnlineTakeawayApprovalMode;
+  storePhone?: string;
+  googleMapsUrl?: string;
+  defaultBaristaPrepMins?: number;
+  defaultKitchenPrepMins?: number;
+  taxMode?: TaxMode;
+  gstRatePercent?: number;
+  brandAccentColor?: string;
   paymentMode: CustomerPaymentMode;
   receiptWidth: '58mm' | '80mm';
 }
@@ -141,20 +199,25 @@ export interface BillItem {
   note: string;
   kot_id: string;
   added_at: number;
+  taxExempt?: boolean;
   voided?: boolean;
   void_reason?: string;
 }
 
 export interface Bill {
   bill_id: string;
+  display_number?: string; // Humanized sequential bill number e.g. "#1001"
+  invoice_number?: string; // Gap-free FY GST invoice number e.g. "INV/26-27/0001" (allocated ONLY on PAID)
   cafe_id: string;
   table_id: string;
   order_type?: OrderType;
   token_number?: string | null;
+  pickup_time_label?: string;
   parcel_charge?: number;
   parcel_charge_waived?: boolean;
   customer_name: string;
   customer_phone: string;
+  guest_uid?: string;
   session_token: string;
   source: BillSource;
   status: BillStatus;
@@ -163,6 +226,9 @@ export interface Bill {
   discount_type: DiscountType;
   discount_value: number;
   discount_amount: number;
+  tax_mode?: TaxMode;
+  gst_rate_percent?: number;
+  taxable_value?: number;
   cgst_amount: number;
   sgst_amount: number;
   total: number;
@@ -171,6 +237,8 @@ export interface Bill {
   created_at: number;
   paid_at: number | null;
   paid_month?: string; // "YYYY-MM" local calendar month stamped on settlement
+  cancel_reason?: string;
+  cancelled_at?: number | null;
 }
 
 export interface KOTItem {
@@ -186,10 +254,14 @@ export interface KOTItem {
 export interface KOT {
   kot_id: string;
   bill_id: string;
+  display_number?: string; // Humanized sequential bill number e.g. "#1001"
   table_id: string;
   order_type?: OrderType;
   token_number?: string | null;
+  pickup_time_label?: string;
   customer_name: string;
+  customer_phone?: string;
+  guest_uid?: string;
   is_addon: boolean;
   source: BillSource;
   station: Station;
@@ -204,6 +276,7 @@ export interface ServiceRequest {
   req_id: string;
   table_id: string;
   bill_id: string | null;
+  guest_uid?: string;
   customer_name: string;
   type: ServiceRequestType;
   resolved: boolean;
@@ -212,7 +285,7 @@ export interface ServiceRequest {
 
 export interface AuditLog {
   log_id: string;
-  action: 'VOID_ITEM';
+  action: 'VOID_ITEM' | 'CANCEL_TAKEAWAY';
   bill_id: string;
   table_id: string;
   item_name: string;
@@ -245,6 +318,7 @@ export interface DailySummaryDoc {
   paidBillsCount: number;
   dineInCount: number;
   takeawayCount: number;
+  onlineTakeawayCount?: number;
   grossRevenue: number;
   taxableSubtotal: number;
   cgstTotal: number;
@@ -256,6 +330,9 @@ export interface DailySummaryDoc {
   cardTotal: number;
   voidCount: number;
   voidValue: number;
+  cashExpensesTotal?: number;
+  otherExpensesTotal?: number;
+  expensesCount?: number;
   newCustomerVisits: number;
   repeatCustomerVisits: number;
   hourlyOrders: Record<string, number>; // "h00".."h23"

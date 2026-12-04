@@ -25,6 +25,7 @@ import {
   fetchDailySummariesRangeOnce,
   fetchPaidBillsForMonthOnce,
   fetchTopCustomersOnce,
+  IS_FIREBASE_LIVE,
   PaginatedResult,
   seedSevenDaySampleOrdersOnce,
   updateCafeDoc,
@@ -353,7 +354,7 @@ export function AnalyticsDashboardTab({
                   key={opt.id}
                   type="button"
                   onClick={() => setRangePreset(opt.id)}
-                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                     rangePreset === opt.id
                       ? 'bg-white text-[#1C1613] shadow-xs'
                       : 'text-[#6E6359] hover:text-[#1C1613]'
@@ -364,15 +365,17 @@ export function AnalyticsDashboardTab({
               ))}
             </div>
 
-            <button
-              type="button"
-              disabled={seedingSample || loadingSummaries}
-              onClick={() => void handleSeedSampleOrders()}
-              className="min-h-[44px] px-3.5 rounded-xl border border-[#EBD8C3] bg-[#FAF3EC] hover:bg-[#F3E5D4] disabled:opacity-50 text-xs font-semibold text-[#9A4D1A] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <Database className={`w-3.5 h-3.5 ${seedingSample ? 'animate-pulse' : ''}`} />
-              <span>{seedingSample ? 'Seeding 7D...' : 'Load 7D Sample Data'}</span>
-            </button>
+            {!IS_FIREBASE_LIVE && (
+              <button
+                type="button"
+                disabled={seedingSample || loadingSummaries}
+                onClick={() => void handleSeedSampleOrders()}
+                className="min-h-[44px] px-3.5 rounded-xl border border-[#EBD8C3] bg-[#FAF3EC] hover:bg-[#F3E5D4] disabled:opacity-50 text-xs font-semibold text-[#9A4D1A] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Database className={`w-3.5 h-3.5 ${seedingSample ? 'animate-pulse' : ''}`} />
+                <span>{seedingSample ? 'Seeding 7D...' : 'Load 7D Sample Data'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -409,7 +412,7 @@ export function AnalyticsDashboardTab({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setSubTab(tab.id)}
-                className={`min-h-[42px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors ${
+                className={`min-h-[44px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors ${
                   active
                     ? 'bg-[#1C1613] text-white'
                     : 'text-[#6E6359] hover:text-[#1C1613] hover:bg-[#F7F5F0]'
@@ -429,7 +432,7 @@ export function AnalyticsDashboardTab({
           <button
             type="button"
             onClick={() => setToastMsg('')}
-            className="text-white/70 hover:text-white text-xs font-semibold ml-3"
+            className="min-h-[44px] px-2 text-white/80 hover:text-white text-xs font-semibold ml-3"
           >
             Dismiss
           </button>
@@ -448,20 +451,22 @@ export function AnalyticsDashboardTab({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={seedingSample}
-              onClick={() => void handleSeedSampleOrders()}
-              className="min-h-[42px] px-4 rounded-xl bg-[#1C1613] hover:bg-[#322721] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
-            >
-              <Database className="w-3.5 h-3.5" />
-              <span>{seedingSample ? 'Loading Sample Data...' : 'Load 7-Day Sample Orders'}</span>
-            </button>
+            {!IS_FIREBASE_LIVE && (
+              <button
+                type="button"
+                disabled={seedingSample}
+                onClick={() => void handleSeedSampleOrders()}
+                className="min-h-[44px] px-4 rounded-xl bg-[#1C1613] hover:bg-[#322721] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>{seedingSample ? 'Loading Sample Data...' : 'Load 7-Day Sample Orders'}</span>
+              </button>
+            )}
             {onNavigateSettings && (
               <button
                 type="button"
                 onClick={onNavigateSettings}
-                className="min-h-[42px] px-4 rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] text-white text-xs font-semibold whitespace-nowrap"
+                className="min-h-[44px] px-4 rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] text-white text-xs font-semibold whitespace-nowrap"
               >
                 Open Settings &amp; Sync Past Bills
               </button>
@@ -487,7 +492,7 @@ export function AnalyticsDashboardTab({
                   {formatINR(analytics.grossRevenue)}
                 </p>
               )}
-              <p className="text-[11px] text-[#6E6359] font-mono tabular-nums">
+              <p className="text-xs text-[#6E6359] font-mono tabular-nums">
                 Taxable {formatINR(analytics.taxableSubtotal)} · GST{' '}
                 {formatINR(analytics.cgstTotal + analytics.sgstTotal)}
               </p>
@@ -503,8 +508,11 @@ export function AnalyticsDashboardTab({
                   {analytics.paidBillsCount}
                 </p>
               )}
-              <p className="text-[11px] text-[#6E6359] tabular-nums">
+              <p className="text-xs text-[#6E6359] tabular-nums">
                 {analytics.dineInCount} Dine-In · {analytics.takeawayCount} Takeaway
+                {analytics.onlineTakeawayCount > 0
+                  ? ` (${analytics.onlineTakeawayCount} Online)`
+                  : ''}
               </p>
             </div>
 
@@ -518,7 +526,7 @@ export function AnalyticsDashboardTab({
                   {formatINR(analytics.avgOrderValue)}
                 </p>
               )}
-              <p className="text-[11px] text-[#6E6359] tabular-nums">
+              <p className="text-xs text-[#6E6359] tabular-nums">
                 Parcel {formatINR(analytics.parcelTotal)} · Discounts{' '}
                 {formatINR(analytics.discountTotal)}
               </p>
@@ -528,7 +536,7 @@ export function AnalyticsDashboardTab({
             <div className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-2">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-medium text-[#6E6359]">Payment Split</p>
-                <span className="text-[11px] font-mono tabular-nums text-[#6E6359]">
+                <span className="text-xs font-mono tabular-nums text-[#6E6359]">
                   UPI {analytics.upiPct}%
                 </span>
               </div>
@@ -555,7 +563,7 @@ export function AnalyticsDashboardTab({
                   />
                 )}
               </div>
-              <div className="grid grid-cols-3 gap-1 text-[11px] font-mono tabular-nums">
+              <div className="grid grid-cols-3 gap-1 text-xs font-mono tabular-nums">
                 <div>
                   <span className="text-[#9A4D1A] font-semibold">UPI</span>
                   <span className="block text-[#1C1613]">{formatINR(analytics.upiTotal)}</span>
@@ -568,6 +576,52 @@ export function AnalyticsDashboardTab({
                   <span className="text-[#6E6359] font-semibold">Card</span>
                   <span className="block text-[#1C1613]">{formatINR(analytics.cardTotal)}</span>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Expenses & Net Cash Flow Strip (from dailySummaries rollups — 0 extra reads) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="bg-white rounded-2xl border border-[#E7E2D8] p-4 flex items-center justify-between gap-3">
+              <div className="space-y-1">
+                <p className="text-xs font-medium text-[#6E6359]">
+                  Total Expenses ({analytics.expensesCount}{' '}
+                  {analytics.expensesCount === 1 ? 'entry' : 'entries'})
+                </p>
+                {loadingSummaries ? (
+                  <div className="h-7 w-28 rounded-lg bg-[#F3EFE8] animate-pulse" />
+                ) : (
+                  <p className="font-mono text-xl font-bold tabular-nums text-[#B91C1C]">
+                    {formatINR(analytics.totalExpenses)}
+                  </p>
+                )}
+                <p className="text-xs text-[#6E6359] font-mono tabular-nums">
+                  Cash Drawer {formatINR(analytics.cashExpensesTotal)} · UPI{' '}
+                  {formatINR(analytics.otherExpensesTotal)}
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-[#E7E2D8] p-4 flex items-center justify-between gap-3">
+              <div className="space-y-1">
+                <p className="text-xs font-medium text-[#6E6359]">
+                  Net Cash Flow (Revenue − Expenses)
+                </p>
+                {loadingSummaries ? (
+                  <div className="h-7 w-28 rounded-lg bg-[#F3EFE8] animate-pulse" />
+                ) : (
+                  <p
+                    className={`font-mono text-xl font-bold tabular-nums ${
+                      analytics.netCashFlow >= 0 ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                    }`}
+                  >
+                    {formatINR(analytics.netCashFlow)}
+                  </p>
+                )}
+                <p className="text-xs text-[#6E6359] font-mono tabular-nums">
+                  Gross {formatINR(analytics.grossRevenue)} − Expenses{' '}
+                  {formatINR(analytics.totalExpenses)}
+                </p>
               </div>
             </div>
           </div>
@@ -596,7 +650,7 @@ export function AnalyticsDashboardTab({
             <div className="overflow-x-auto pb-1">
               <div className="min-w-[660px] space-y-1.5">
                 {/* Hour Column Headers */}
-                <div className="grid grid-cols-[44px_repeat(16,minmax(0,1fr))] gap-1 text-[10px] font-mono text-[#6E6359]">
+                <div className="grid grid-cols-[44px_repeat(16,minmax(0,1fr))] gap-1 text-xs font-mono text-[#6E6359]">
                   <div />
                   {HEATMAP_HOURS.map((h) => (
                     <div key={h} className="text-center">
@@ -627,7 +681,7 @@ export function AnalyticsDashboardTab({
                             setSelectedCell({ dayLabel: day.label, hour: h, count: val })
                           }
                           title={`${day.label} ${formatHourRangeLong(h)}: ${val} orders`}
-                          className={`h-8 rounded-md border text-[11px] font-mono tabular-nums font-semibold transition-transform hover:scale-[1.04] ${getHeatmapCellStyle(
+                          className={`h-8 rounded-md border text-xs font-mono tabular-nums font-semibold transition-transform hover:scale-[1.04] ${getHeatmapCellStyle(
                             val,
                             analytics.heatmapMax
                           )} ${isSelected ? 'ring-2 ring-[#1C1613] ring-offset-1' : ''}`}
@@ -647,7 +701,7 @@ export function AnalyticsDashboardTab({
                 <Clock className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
                 <span>{analytics.timingInsight}</span>
               </p>
-              <div className="flex items-center gap-1.5 text-[11px] text-[#6E6359]">
+              <div className="flex items-center gap-1.5 text-xs text-[#6E6359]">
                 <span>Quiet</span>
                 <span className="w-3.5 h-3.5 rounded bg-[#F5F1EA] border border-[#EBE5DB]" />
                 <span className="w-3.5 h-3.5 rounded bg-[#F5E6D3]" />
@@ -679,7 +733,7 @@ export function AnalyticsDashboardTab({
                     <h4 className="text-sm font-bold text-[#1C1613]">Barista Station</h4>
                   </div>
                   <span
-                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${baristaSla.className}`}
+                    className={`px-2 py-0.5 rounded-md text-xs font-semibold ${baristaSla.className}`}
                   >
                     {baristaSla.label}
                   </span>
@@ -687,19 +741,19 @@ export function AnalyticsDashboardTab({
 
                 <div className="grid grid-cols-3 gap-3">
                   <div>
-                    <p className="text-[11px] text-[#6E6359]">Avg Prep Time</p>
+                    <p className="text-xs text-[#6E6359]">Avg Prep Time</p>
                     <p className="font-mono text-xl font-bold tabular-nums text-[#1C1613]">
                       {analytics.barista.count > 0 ? `${analytics.barista.avgMins}m` : '—'}
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11px] text-[#6E6359]">Completed</p>
+                    <p className="text-xs text-[#6E6359]">Completed</p>
                     <p className="font-mono text-xl font-bold tabular-nums text-[#1C1613]">
                       {analytics.barista.count}
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11px] text-[#6E6359]">&gt;15m Breach</p>
+                    <p className="text-xs text-[#6E6359]">&gt;15m Breach</p>
                     <p className="font-mono text-xl font-bold tabular-nums text-[#1C1613]">
                       {analytics.barista.count > 0 ? `${analytics.barista.breachPct}%` : '—'}
                     </p>
@@ -728,7 +782,7 @@ export function AnalyticsDashboardTab({
                     <h4 className="text-sm font-bold text-[#1C1613]">Kitchen Station</h4>
                   </div>
                   <span
-                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${kitchenSla.className}`}
+                    className={`px-2 py-0.5 rounded-md text-xs font-semibold ${kitchenSla.className}`}
                   >
                     {kitchenSla.label}
                   </span>
@@ -736,19 +790,19 @@ export function AnalyticsDashboardTab({
 
                 <div className="grid grid-cols-3 gap-3">
                   <div>
-                    <p className="text-[11px] text-[#6E6359]">Avg Prep Time</p>
+                    <p className="text-xs text-[#6E6359]">Avg Prep Time</p>
                     <p className="font-mono text-xl font-bold tabular-nums text-[#1C1613]">
                       {analytics.kitchen.count > 0 ? `${analytics.kitchen.avgMins}m` : '—'}
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11px] text-[#6E6359]">Completed</p>
+                    <p className="text-xs text-[#6E6359]">Completed</p>
                     <p className="font-mono text-xl font-bold tabular-nums text-[#1C1613]">
                       {analytics.kitchen.count}
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11px] text-[#6E6359]">&gt;15m Breach</p>
+                    <p className="text-xs text-[#6E6359]">&gt;15m Breach</p>
                     <p className="font-mono text-xl font-bold tabular-nums text-[#1C1613]">
                       {analytics.kitchen.count > 0 ? `${analytics.kitchen.breachPct}%` : '—'}
                     </p>
@@ -835,7 +889,7 @@ export function AnalyticsDashboardTab({
                 <button
                   type="button"
                   onClick={() => setShowAllCategories((v) => !v)}
-                  className="min-h-[42px] px-4 rounded-xl border border-[#D8D0C3] bg-[#FAF8F4] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613]"
+                  className="min-h-[44px] px-4 rounded-xl border border-[#D8D0C3] bg-[#FAF8F4] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613]"
                 >
                   {showAllCategories
                     ? 'Show Top 8 Categories'
@@ -886,7 +940,7 @@ export function AnalyticsDashboardTab({
                       </div>
 
                       <div className="flex items-center justify-between gap-2 pt-1">
-                        <span className="text-[11px] text-[#6E6359]">
+                        <span className="text-xs text-[#6E6359]">
                           Upsell item: <strong className="text-[#1C1613]">{pair.pairedName}</strong>
                         </span>
                         <button
@@ -898,7 +952,7 @@ export function AnalyticsDashboardTab({
                               pair.pairedName
                             )
                           }
-                          className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                          className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                             isUpsellActive
                               ? 'bg-[#ECFDF3] border border-[#BBF7D0] text-[#15803D] hover:bg-[#DCFCE7]'
                               : 'bg-[#1C1613] hover:bg-[#322721] text-white disabled:opacity-45'
@@ -941,7 +995,7 @@ export function AnalyticsDashboardTab({
               </div>
               <div className="flex items-center gap-3">
                 <div className="text-right">
-                  <p className="text-[11px] text-[#6E6359]">Repeat Visit Rate</p>
+                  <p className="text-xs text-[#6E6359]">Repeat Visit Rate</p>
                   <p className="font-mono text-xl font-bold tabular-nums text-[#15803D]">
                     {analytics.repeatRatePct}%
                   </p>
@@ -950,7 +1004,7 @@ export function AnalyticsDashboardTab({
                   type="button"
                   disabled={loadingCustomers}
                   onClick={() => void loadCustomersOnDemand()}
-                  className="min-h-[40px] px-3 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-3 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] inline-flex items-center gap-1.5"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingCustomers ? 'animate-spin' : ''}`} />
                   <span>Reload CRM</span>
@@ -1046,7 +1100,7 @@ export function AnalyticsDashboardTab({
                             href={waHref}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="min-h-[38px] px-3 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                            className="min-h-[44px] px-3 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                           >
                             <MessageCircle className="w-3.5 h-3.5" />
                             <span>WhatsApp</span>
@@ -1119,7 +1173,7 @@ export function AnalyticsDashboardTab({
                           href={waHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="min-h-[38px] px-3 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                          className="min-h-[44px] px-3 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                           <span>Send We-Miss-You Offer</span>
@@ -1227,7 +1281,7 @@ export function AnalyticsDashboardTab({
                 type="button"
                 disabled={loadingAudit}
                 onClick={() => void loadAuditLogs(true)}
-                className="min-h-[40px] px-3 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] inline-flex items-center gap-1.5"
+                className="min-h-[44px] px-3 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] inline-flex items-center gap-1.5"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loadingAudit ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
@@ -1237,7 +1291,7 @@ export function AnalyticsDashboardTab({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-[#EAE4D9] bg-[#FAF8F4] text-[11px] font-semibold text-[#6E6359]">
+                  <tr className="border-b border-[#EAE4D9] bg-[#FAF8F4] text-xs font-semibold text-[#6E6359]">
                     <th className="py-3 px-4">Time</th>
                     <th className="py-3 px-4">Bill / Table</th>
                     <th className="py-3 px-4">Voided Item</th>
@@ -1274,7 +1328,7 @@ export function AnalyticsDashboardTab({
                           <span className="font-mono text-xs font-bold text-[#1C1613]">
                             {log.bill_id}
                           </span>
-                          <span className="block text-[11px] text-[#6E6359]">{log.table_id}</span>
+                          <span className="block text-xs text-[#6E6359]">{log.table_id}</span>
                         </td>
                         <td className="py-3 px-4 text-xs font-semibold text-[#1C1613]">
                           {log.item_name}
@@ -1301,7 +1355,7 @@ export function AnalyticsDashboardTab({
                   type="button"
                   disabled={loadingAudit}
                   onClick={() => void loadAuditLogs(false)}
-                  className="min-h-[42px] px-5 rounded-xl bg-[#1C1613] text-white text-xs font-semibold"
+                  className="min-h-[44px] px-5 rounded-xl bg-[#1C1613] text-white text-xs font-semibold"
                 >
                   {loadingAudit ? 'Loading...' : 'Load More (Next 50)'}
                 </button>

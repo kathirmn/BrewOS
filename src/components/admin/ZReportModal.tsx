@@ -1,21 +1,32 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bluetooth,
   Calendar,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   FileSpreadsheet,
   MessageCircle,
+  Plus,
   Printer,
   RefreshCw,
   ShieldAlert,
+  Wallet,
   X,
 } from 'lucide-react';
-import { AuditLog, Bill, CafeSettings } from '../../types/brewos';
+import {
+  AdminRole,
+  AuditLog,
+  Bill,
+  CafeSettings,
+  ExpenseDoc,
+} from '../../types/brewos';
 import {
   fetchAllPaidBillsForReportOnce,
   fetchAuditLogsForReportOnce,
+  fetchExpensesByDateOnce,
 } from '../../services/db';
 import { formatINR, getLocalDateKey } from '../../utils/billing';
 import {
@@ -27,50 +38,74 @@ import {
   formatDisplayDate,
   normalizeIndianWhatsappNumber,
 } from '../../utils/zReport';
+import { PettyCashModal } from './PettyCashModal';
 
 interface ZReportModalProps {
   settings: CafeSettings;
   openBills: Bill[];
+  actorRole?: AdminRole;
   onClose: () => void;
 }
 
 export function ZReportModal({
   settings,
   openBills,
+  actorRole = 'CASHIER',
   onClose,
 }: ZReportModalProps) {
   const [selectedDate, setSelectedDate] = useState<string>(() => getLocalDateKey());
   const [paidBills, setPaidBills] = useState<Bill[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [dayExpenses, setDayExpenses] = useState<ExpenseDoc[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
+  const [showPettyCash, setShowPettyCash] = useState<boolean>(false);
+  const [showCashExpenseList, setShowCashExpenseList] = useState<boolean>(false);
 
-  const loadReportData = async () => {
+  const loadReportData = useCallback(async (targetDateKey: string) => {
     setLoading(true);
     setError('');
     try {
-      const [billsData, auditsData] = await Promise.all([
+      const [billsData, auditsData, expensesData] = await Promise.all([
         fetchAllPaidBillsForReportOnce(500),
         fetchAuditLogsForReportOnce(250),
+        fetchExpensesByDateOnce(targetDateKey),
       ]);
       setPaidBills(billsData);
       setAuditLogs(auditsData);
+      setDayExpenses(expensesData);
     } catch {
       setError('Could not load daily closing data. Check connection and try Refresh.');
     } finally {
       setLoading(false);
     }
-  };
-
-  // Strictly on-demand fetch on modal open (ZERO onSnapshot listeners)
-  useEffect(() => {
-    void loadReportData();
   }, []);
 
+  // Strictly on-demand fetch on modal open or date change (ZERO onSnapshot listeners)
+  useEffect(() => {
+    void loadReportData(selectedDate);
+  }, [loadReportData, selectedDate]);
+
+  useEffect(() => {
+    if (showPettyCash) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, showPettyCash]);
+
   const summary = useMemo(
-    () => computeZReportSummary(selectedDate, paidBills, auditLogs, openBills),
-    [selectedDate, paidBills, auditLogs, openBills]
+    () =>
+      computeZReportSummary(
+        selectedDate,
+        paidBills,
+        auditLogs,
+        openBills,
+        dayExpenses
+      ),
+    [selectedDate, paidBills, auditLogs, openBills, dayExpenses]
   );
 
   const whatsAppUrl = useMemo(
@@ -168,35 +203,42 @@ export function ZReportModal({
               onChange={(e) => {
                 if (e.target.value) {
                   setSelectedDate(e.target.value);
-                  void loadReportData();
                 }
               }}
               aria-label="Select Z-Report date"
-              className="min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs font-semibold text-[#1C1613]"
+              className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs font-semibold text-[#1C1613]"
             />
             {selectedDate !== getLocalDateKey() && (
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedDate(getLocalDateKey());
-                  void loadReportData();
-                }}
-                className="min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FAF8F4] text-xs font-semibold text-[#9A4D1A]"
+                onClick={() => setSelectedDate(getLocalDateKey())}
+                className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FAF8F4] text-xs font-semibold text-brand-accent"
               >
                 Today
               </button>
             )}
           </div>
 
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadReportData()}
-            className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowPettyCash(true)}
+              className="min-h-[44px] px-3.5 rounded-xl border border-brand-accent-soft bg-brand-accent-soft text-brand-accent text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Log Petty Cash</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void loadReportData(selectedDate)}
+              className="min-h-[44px] px-3.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
 
         {/* Scrollable Financial Summary */}
@@ -249,27 +291,29 @@ export function ZReportModal({
                 </div>
               </div>
 
-              {/* Payment Mode Reconciliation (Honors Split Payments) */}
-              <section className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-3">
-                <div>
-                  <h3 className="text-sm font-bold text-[#1C1613]">
-                    Payment Mode Reconciliation
-                  </h3>
-                  <p className="text-[11px] text-[#6E6359]">
-                    Includes exact Cash, UPI, and Card portions from Split bills.
-                  </p>
+              {/* Payment Mode & Cash Drawer Reconciliation (Honors Splits & Petty Cash) */}
+              <section className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[#1C1613]">
+                      Payment Mode &amp; Cash Drawer Reconciliation
+                    </h3>
+                    <p className="text-xs text-[#6E6359]">
+                      Includes Split bill portions and petty cash paid out from the drawer.
+                    </p>
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div className="rounded-xl bg-[#FAF8F4] border border-[#EAE4D9] p-3">
-                    <p className="text-[11px] font-semibold text-[#6E6359]">
-                      Cash in Drawer
+                    <p className="text-xs font-semibold text-[#6E6359]">
+                      Cash Sales Collected
                     </p>
                     <p className="font-mono text-lg font-bold text-[#1C1613] tabular-nums mt-1">
                       {formatINR(summary.cashInDrawer)}
                     </p>
                   </div>
                   <div className="rounded-xl bg-[#ECFDF5] border border-emerald-200 p-3">
-                    <p className="text-[11px] font-semibold text-[#15803D]">
+                    <p className="text-xs font-semibold text-[#15803D]">
                       UPI Received
                     </p>
                     <p className="font-mono text-lg font-bold text-[#15803D] tabular-nums mt-1">
@@ -277,13 +321,92 @@ export function ZReportModal({
                     </p>
                   </div>
                   <div className="rounded-xl bg-[#FAF8F4] border border-[#EAE4D9] p-3">
-                    <p className="text-[11px] font-semibold text-[#6E6359]">
+                    <p className="text-xs font-semibold text-[#6E6359]">
                       Card Received
                     </p>
                     <p className="font-mono text-lg font-bold text-[#1C1613] tabular-nums mt-1">
                       {formatINR(summary.cardReceived)}
                     </p>
                   </div>
+                </div>
+
+                {/* Cash Drawer Net Reconciliation Box */}
+                <div className="rounded-xl border border-[#E7E2D8] bg-[#FAF8F4] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between text-xs text-[#6E6359]">
+                    <span>Cash Sales Collected</span>
+                    <span className="font-mono font-semibold text-[#1C1613] tabular-nums">
+                      {formatINR(summary.cashInDrawer)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-[#B91C1C]">
+                    <span className="flex items-center gap-1.5">
+                      <Wallet className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Less: Petty Cash Paid Out ({summary.cashExpenses.length})
+                      </span>
+                    </span>
+                    <span className="font-mono font-semibold tabular-nums">
+                      -{formatINR(summary.cashExpensesTotal)}
+                    </span>
+                  </div>
+                  {summary.upiExpensesTotal > 0 && (
+                    <div className="flex items-center justify-between text-[11px] text-[#6E6359]">
+                      <span>Other Expenses Paid via UPI (excluded from drawer)</span>
+                      <span className="font-mono tabular-nums">
+                        {formatINR(summary.upiExpensesTotal)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="pt-2 border-t border-[#E2DACD] flex items-center justify-between gap-2">
+                    <span className="text-xs sm:text-sm font-bold text-[#1C1613]">
+                      Expected Net Cash in Drawer
+                    </span>
+                    <span className="font-mono text-base sm:text-lg font-bold text-[#15803D] tabular-nums">
+                      {formatINR(summary.expectedNetCashInDrawer)}
+                    </span>
+                  </div>
+
+                  {summary.cashExpenses.length > 0 && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowCashExpenseList((v) => !v)}
+                        className="text-xs font-semibold text-brand-accent flex items-center gap-1 hover:underline"
+                      >
+                        {showCashExpenseList ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {showCashExpenseList
+                            ? 'Hide petty cash breakdown'
+                            : `View ${summary.cashExpenses.length} petty cash ${
+                                summary.cashExpenses.length === 1 ? 'entry' : 'entries'
+                              }`}
+                        </span>
+                      </button>
+
+                      {showCashExpenseList && (
+                        <ul className="mt-2 space-y-1.5 pt-2 border-t border-[#EAE4D9]">
+                          {summary.cashExpenses.map((exp) => (
+                            <li
+                              key={exp.id}
+                              className="flex items-center justify-between gap-2 text-xs text-[#6E6359]"
+                            >
+                              <span className="truncate">
+                                <strong className="text-[#1C1613]">{exp.category}</strong>
+                                {exp.note ? ` · ${exp.note}` : ''}
+                              </span>
+                              <span className="font-mono font-semibold text-[#B91C1C] tabular-nums shrink-0">
+                                -{formatINR(exp.amount)}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
                 </div>
               </section>
 
@@ -310,19 +433,19 @@ export function ZReportModal({
                     </span>
                   </div>
                   <div className="flex justify-between pt-1.5 border-t border-[#F0EBE2]">
-                    <span>CGST (2.5%)</span>
+                    <span>CGST</span>
                     <span className="font-mono tabular-nums text-[#1C1613]">
                       {formatINR(summary.cgstTotal)}
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span>SGST (2.5%)</span>
+                    <span>SGST</span>
                     <span className="font-mono tabular-nums text-[#1C1613]">
                       {formatINR(summary.sgstTotal)}
                     </span>
                   </div>
                   <div className="flex justify-between font-semibold text-[#1C1613]">
-                    <span>Total GST (5%)</span>
+                    <span>Total GST</span>
                     <span className="font-mono tabular-nums">
                       {formatINR(summary.totalGst)}
                     </span>
@@ -423,6 +546,15 @@ export function ZReportModal({
           </div>
         </div>
       </div>
+
+      {showPettyCash && (
+        <PettyCashModal
+          actorRole={actorRole}
+          initialDateKey={selectedDate}
+          onClose={() => setShowPettyCash(false)}
+          onChanged={() => void loadReportData(selectedDate)}
+        />
+      )}
     </div>
   );
 }

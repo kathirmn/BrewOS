@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BellRing,
   BookOpen,
   CheckCircle2,
@@ -10,7 +11,10 @@ import {
   Coffee,
   Droplets,
   ExternalLink,
+  MapPin,
   Minus,
+  PackageCheck,
+  Phone,
   Plus,
   QrCode,
   Receipt,
@@ -21,12 +25,16 @@ import {
   User,
   Utensils,
   X,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import { usePortalData } from '../../context/PortalDataProvider';
 import { CATEGORY_IMAGE_MAP } from '../../data/seedMenu';
 import {
   createServiceRequest,
+  fetchTodayDailySummaryOnce,
+  findActiveOnlineTakeawayForPhoneOnce,
+  getBillOnce,
   placeOrderAtomic,
   recoverCustomerSession,
   setSavedTableBillId,
@@ -34,17 +42,42 @@ import {
 import {
   CartItem,
   CategoryConfig,
+  DailySummaryDoc,
   MenuItem,
+  PickupTimeOption,
   ServiceRequestType,
 } from '../../types/brewos';
-import { formatINR, formatPaymentLabel, roundMoney } from '../../utils/billing';
+import {
+  calculateParcelCharge,
+  formatBillNumber,
+  formatINR,
+  formatPaymentLabel,
+  formatPrimaryInvoiceNumber,
+  getCafeInitials,
+  getStationPrepEstimateMins,
+  isOnlineTakeawayOrder,
+  PICKUP_TIME_OPTIONS,
+  roundMoney,
+  sanitizeHttpUrl,
+  sanitizeTelHref,
+} from '../../utils/billing';
+import {
+  calculateGstTotals,
+  formatHalfGstRate,
+  getBillTaxableValue,
+  getInclusiveTaxBannerText,
+  resolveBillTaxConfig,
+  resolveTaxConfig,
+} from '../../utils/taxMath';
 import {
   clearCachedCart,
+  getActiveTakeawayBillId,
   getCachedCart,
   getCachedCustomerProfile,
   getTodayDateStamp,
   saveCachedCart,
   saveCachedCustomerProfile,
+  setActiveTakeawayBillId,
 } from '../../utils/customerCache';
 import {
   CategoryEvaluation,
@@ -61,6 +94,8 @@ import { UpiQrCard } from '../shared/UpiQrCard';
 interface CustomerPortalProps {
   tableId: string;
   tableLockedByQr: boolean;
+  takeawayMode?: boolean;
+  onOpenStaffGate?: () => void;
   onChangeTable?: (nextTableId: string) => void;
 }
 
@@ -107,11 +142,11 @@ function CategoryPhotoBanner({
       )}
 
       {/* Measured contrast scrim (>= 4.5:1 text legibility) */}
-      <div className="absolute inset-0 bg-gradient-to-t from-black/82 via-black/42 to-black/20" />
+      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent" />
 
       {evaluation?.isHappyHourActive && (
         <div className="absolute top-2.5 left-3 right-3 flex items-center">
-          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#9A4D1A] text-white text-[11px] font-bold shadow-sm max-w-full truncate">
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand-accent text-white text-xs font-bold shadow-sm max-w-full truncate">
             <Zap className="w-3 h-3 fill-amber-200 text-amber-200 shrink-0" />
             <span className="truncate">
               {evaluation.happyHourLabel} · {evaluation.happyHourDiscountPercent}% OFF
@@ -148,11 +183,14 @@ function CategoryPhotoBanner({
 export function CustomerPortal({
   tableId,
   tableLockedByQr,
+  takeawayMode = false,
+  onOpenStaffGate,
   onChangeTable,
 }: CustomerPortalProps) {
-  const { cafe, myBill, myKots, setMyBillId, myBillId } = usePortalData();
+  const { cafe, myBill, myKots, setMyBillId, myBillId, guestUid } = usePortalData();
+  const cartStorageKey = takeawayMode ? 'ONLINE_TAKEAWAY' : tableId;
 
-  const [view, setView] = useState<CustomerView>('ENTRY');
+  const [view, setView] = useState<CustomerView>(takeawayMode ? 'MENU' : 'ENTRY');
   const [guestName, setGuestName] = useState('');
   const [guestPhone, setGuestPhone] = useState('');
   const [pinInput, setPinInput] = useState('');
@@ -165,6 +203,11 @@ export function CustomerPortal({
   const [editPhone, setEditPhone] = useState('');
   const [profileError, setProfileError] = useState('');
   const [showTablePicker, setShowTablePicker] = useState(false);
+
+  // Public Takeaway Checkout state
+  const [pickupTimeLabel, setPickupTimeLabel] = useState<PickupTimeOption>('ASAP (~15m)');
+  const [editingTakeawayProfile, setEditingTakeawayProfile] = useState(false);
+  const [takeawayNotice, setTakeawayNotice] = useState<string | null>(null);
 
   // Menu, Device-Clock Scheduling & Filtering
   const [searchQuery, setSearchQuery] = useState('');
@@ -182,35 +225,81 @@ export function CustomerPortal({
   }, []);
 
   // Persistent Cart & Checkout
-  const [cart, setCart] = useState<CartItem[]>(() => getCachedCart(tableId));
+  const [cart, setCart] = useState<CartItem[]>(() => getCachedCart(cartStorageKey));
   const [showCartSheet, setShowCartSheet] = useState(false);
   const [showUpiConfirm, setShowUpiConfirm] = useState(false);
   const [placingOrder, setPlacingOrder] = useState(false);
   const [orderError, setOrderError] = useState('');
 
-  // Service Requests, UPI Pay card & Paid Receipt accordion
+  // Service Requests, UPI Pay card, Paid Receipt accordion & 1-read Prep Estimate Summary
   const [serviceToast, setServiceToast] = useState<string | null>(null);
   const [sendingService, setSendingService] = useState<ServiceRequestType | null>(null);
   const [showTrackerUpiCard, setShowTrackerUpiCard] = useState(false);
   const [showPaidReceipt, setShowPaidReceipt] = useState(false);
+  const [todaySummary, setTodaySummary] = useState<DailySummaryDoc | null>(null);
+  const [logoFailed, setLogoFailed] = useState(false);
   const paidAutoSwitchedBillRef = useRef<string | null>(null);
 
   const cafeReady = Boolean(cafe);
   const dailyPinEnabled = Boolean(cafe?.settings.dailyPinEnabled);
   const dailyPinCode = cafe?.settings.dailyPin || '';
-  const cartHydratedTableRef = useRef<string>(tableId);
+  const takeawayPaused = takeawayMode && cafe?.settings.onlineTakeawayEnabled === false;
+  const cartHydratedKeyRef = useRef<string>(cartStorageKey);
 
-  // Keep per-table cart persisted in mobile localStorage across reloads
   useEffect(() => {
-    if (cartHydratedTableRef.current !== tableId) {
-      cartHydratedTableRef.current = tableId;
-      setCart(getCachedCart(tableId));
+    setLogoFailed(false);
+  }, [cafe?.settings.logoUrl]);
+
+  // Quota-safe: max 1 on-demand getDoc on dailySummaries/{today} when an OPEN bill is tracked
+  useEffect(() => {
+    if (view !== 'TRACKER' || !myBill || myBill.status !== 'OPEN') return;
+    let cancelled = false;
+    void fetchTodayDailySummaryOnce().then((doc) => {
+      if (!cancelled) setTodaySummary(doc);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [view, myBill?.bill_id, myBill?.status]);
+
+  // Escape key dismissal for all modals and bottom sheets
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (customizingItem) return; // ItemCustomizerSheet handles its own Escape key
+      if (showCartSheet) {
+        if (showUpiConfirm) setShowUpiConfirm(false);
+        else setShowCartSheet(false);
+      } else if (showMenuJumpSheet) {
+        setShowMenuJumpSheet(false);
+      } else if (showProfileModal) {
+        setShowProfileModal(false);
+      } else if (showTablePicker) {
+        setShowTablePicker(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    customizingItem,
+    showCartSheet,
+    showUpiConfirm,
+    showMenuJumpSheet,
+    showProfileModal,
+    showTablePicker,
+  ]);
+
+  // Keep per-context cart persisted in mobile localStorage across reloads
+  useEffect(() => {
+    if (cartHydratedKeyRef.current !== cartStorageKey) {
+      cartHydratedKeyRef.current = cartStorageKey;
+      setCart(getCachedCart(cartStorageKey));
       return;
     }
-    saveCachedCart(tableId, cart);
-  }, [cart, tableId]);
+    saveCachedCart(cartStorageKey, cart);
+  }, [cart, cartStorageKey]);
 
-  // Smart Mobile Cache Boot & Post-Paid Recovery
+  // Smart Mobile Cache Boot & Post-Paid Recovery (handles both Root Takeaway and Dine-In QR)
   useEffect(() => {
     if (!cafeReady) return;
     let cancelled = false;
@@ -219,7 +308,7 @@ export function CustomerPortal({
 
     const hydrateSession = async () => {
       const cachedProfile = getCachedCustomerProfile();
-      const restoredCart = getCachedCart(tableId);
+      const restoredCart = getCachedCart(cartStorageKey);
       if (!cancelled) {
         setCart(restoredCart);
         if (cachedProfile) {
@@ -228,8 +317,40 @@ export function CustomerPortal({
         }
       }
 
-      // Check for an active OPEN bill on this table (1 getDoc first; phone match fallback)
-      const activeBill = await recoverCustomerSession(tableId, cachedProfile?.phone);
+      if (takeawayMode) {
+        // Check for an active online takeaway order saved on this phone (1 getDoc max)
+        const savedTakeawayId = getActiveTakeawayBillId();
+        if (savedTakeawayId) {
+          const activeTakeaway = await getBillOnce(savedTakeawayId);
+          if (cancelled) return;
+          if (
+            activeTakeaway &&
+            (activeTakeaway.status === 'PENDING_APPROVAL' ||
+              activeTakeaway.status === 'OPEN')
+          ) {
+            setMyBillId(activeTakeaway.bill_id);
+            if (activeTakeaway.customer_name) setGuestName(activeTakeaway.customer_name);
+            if (activeTakeaway.customer_phone) setGuestPhone(activeTakeaway.customer_phone);
+            setView('TRACKER');
+            setBooting(false);
+            return;
+          }
+          setActiveTakeawayBillId(null);
+        }
+        if (!cancelled) {
+          setMyBillId(null);
+          setView('MENU');
+          setBooting(false);
+        }
+        return;
+      }
+
+      // Dine-In QR Flow: Check for an active OPEN bill on this table (1 getDoc first; guestUid match fallback)
+      const activeBill = await recoverCustomerSession(
+        tableId,
+        cachedProfile?.phone,
+        guestUid
+      );
       if (cancelled) return;
 
       if (activeBill && activeBill.status === 'OPEN') {
@@ -269,14 +390,27 @@ export function CustomerPortal({
     return () => {
       cancelled = true;
     };
-  }, [cafeReady, tableId, dailyPinEnabled, dailyPinCode, setMyBillId]);
+  }, [
+    cafeReady,
+    takeawayMode,
+    cartStorageKey,
+    tableId,
+    dailyPinEnabled,
+    dailyPinCode,
+    guestUid,
+    setMyBillId,
+  ]);
 
   // When Admin settles the customer's active bill live, automatically transition them to the
   // celebratory Thank You & Google Review screen and clear the saved active bill session token
   // while keeping their cached Name & Phone intact for immediate repeat ordering.
   useEffect(() => {
     if (myBill && myBill.status === 'PAID') {
-      setSavedTableBillId(tableId, null);
+      if (takeawayMode || isOnlineTakeawayOrder(myBill)) {
+        setActiveTakeawayBillId(null);
+      } else {
+        setSavedTableBillId(tableId, null);
+      }
       if (paidAutoSwitchedBillRef.current !== myBill.bill_id) {
         paidAutoSwitchedBillRef.current = myBill.bill_id;
         setShowCartSheet(false);
@@ -285,7 +419,7 @@ export function CustomerPortal({
         setView('TRACKER');
       }
     }
-  }, [myBill, tableId]);
+  }, [myBill, tableId, takeawayMode]);
 
   const handleEntrySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -316,7 +450,7 @@ export function CustomerPortal({
 
     setBooting(true);
     try {
-      const matched = await recoverCustomerSession(tableId, cleanPhone);
+      const matched = await recoverCustomerSession(tableId, cleanPhone, guestUid);
       if (matched && matched.status === 'OPEN') {
         setMyBillId(matched.bill_id);
         setGuestName(matched.customer_name);
@@ -360,8 +494,10 @@ export function CustomerPortal({
 
   const handleStartFreshOrderAfterPaid = () => {
     setSavedTableBillId(tableId, null);
+    setActiveTakeawayBillId(null);
     setMyBillId(null);
     setShowPaidReceipt(false);
+    setTakeawayNotice(null);
     paidAutoSwitchedBillRef.current = null;
     setView('MENU');
   };
@@ -445,6 +581,22 @@ export function CustomerPortal({
     [activeCategories]
   );
 
+  const bestsellerItems = useMemo(() => {
+    return menuItems
+      .filter((item) => {
+        if (!item.inStock) return false;
+        if (!(item.popular || item.isFeatured || item.isUpsell)) return false;
+        if (vegOnly && item.dietary !== 'VEG') return false;
+        return getEffectiveItemPricing(item, categoryByName, nowClock).isAvailable;
+      })
+      .sort((a, b) => {
+        const aScore = (a.isFeatured || a.popular ? 2 : 0) + (a.isUpsell ? 1 : 0);
+        const bScore = (b.isFeatured || b.popular ? 2 : 0) + (b.isUpsell ? 1 : 0);
+        return bScore - aScore;
+      })
+      .slice(0, 10);
+  }, [menuItems, vegOnly, categoryByName, nowClock]);
+
   const jumpCategoriesLatest = useMemo(
     () => activeCategories.filter((c) => c.menuGroup === 'LATEST'),
     [activeCategories]
@@ -527,11 +679,22 @@ export function CustomerPortal({
       .filter((c) => c.menuItem.id === itemId)
       .reduce((sum, c) => sum + c.quantity, 0);
 
+  const cartTaxConfig = useMemo(
+    () => resolveTaxConfig(cafe?.settings),
+    [cafe?.settings]
+  );
+
   const cartSummary = useMemo(() => {
     const count = cart.reduce((sum, c) => sum + c.quantity, 0);
-    const subtotal = roundMoney(
-      cart.reduce((sum, c) => sum + c.unitPrice * c.quantity, 0)
-    );
+    const parcelCharge =
+      takeawayMode && cafe
+        ? calculateParcelCharge(
+            cart.map((c) => ({ quantity: c.quantity })),
+            'TAKEAWAY',
+            cafe.settings,
+            false
+          )
+        : 0;
     const promoSavings = roundMoney(
       cart.reduce(
         (sum, c) =>
@@ -541,11 +704,30 @@ export function CustomerPortal({
         0
       )
     );
-    const cgst = roundMoney(subtotal * 0.025);
-    const sgst = roundMoney(subtotal * 0.025);
-    const total = roundMoney(subtotal + cgst + sgst);
-    return { count, subtotal, promoSavings, cgst, sgst, total };
-  }, [cart]);
+    const gst = calculateGstTotals(
+      cart.map((c) => ({
+        unit_price: c.unitPrice,
+        quantity: c.quantity,
+        taxExempt: Boolean(c.menuItem.taxExempt),
+      })),
+      'NONE',
+      0,
+      parcelCharge,
+      cartTaxConfig
+    );
+    return {
+      count,
+      subtotal: gst.subtotal,
+      parcelCharge,
+      promoSavings,
+      taxableValue: gst.taxable_value,
+      cgst: gst.cgst_amount,
+      sgst: gst.sgst_amount,
+      total: gst.total,
+      taxMode: gst.tax_mode,
+      gstRatePercent: gst.gst_rate_percent,
+    };
+  }, [cart, takeawayMode, cafe, cartTaxConfig]);
 
   const upsellItems = useMemo(() => {
     const inCartIds = new Set(cart.map((c) => c.menuItem.id));
@@ -579,11 +761,101 @@ export function CustomerPortal({
     return [...ownerFlagged, ...contextual].slice(0, 5);
   }, [cart, menuItems, categoryByName, nowClock]);
 
+  const hasValidTakeawayProfile =
+    guestName.trim().length >= 2 && guestPhone.replace(/\D/g, '').length === 10;
+
   const executeOrderPlacement = async (prepaidUpi: boolean) => {
     if (cart.length === 0 || !cafe) return;
-    setPlacingOrder(true);
     setOrderError('');
 
+    if (takeawayMode) {
+      if (cafe.settings.onlineTakeawayEnabled === false) {
+        setOrderError(
+          'Online takeaway ordering is currently paused — please order at the counter.'
+        );
+        return;
+      }
+      const cleanName = guestName.trim();
+      const cleanPhone = guestPhone.replace(/\D/g, '');
+      if (cleanName.length < 2) {
+        setEditingTakeawayProfile(true);
+        setOrderError('Please enter your name (at least 2 characters) for pickup.');
+        return;
+      }
+      if (cleanPhone.length !== 10) {
+        setEditingTakeawayProfile(true);
+        setOrderError('Please enter a valid 10-digit mobile number for pickup.');
+        return;
+      }
+
+      // Cache Name + Phone in localStorage for instant 1-tap future takeaways
+      const prev = getCachedCustomerProfile();
+      saveCachedCustomerProfile({
+        name: cleanName,
+        phone: cleanPhone,
+        verifiedPin: prev?.verifiedPin,
+        verifiedPinDate: prev?.verifiedPinDate,
+      });
+      setGuestName(cleanName);
+      setGuestPhone(cleanPhone);
+      setEditingTakeawayProfile(false);
+
+      setPlacingOrder(true);
+      try {
+        // Anti-spam guard: max 1 active unpaid online takeaway per phone/device
+        const existingActive = await findActiveOnlineTakeawayForPhoneOnce(
+          cleanPhone,
+          guestUid
+        );
+        if (existingActive) {
+          setActiveTakeawayBillId(existingActive.bill_id);
+          setMyBillId(existingActive.bill_id);
+          setTakeawayNotice(
+            `You already have an active takeaway order (${existingActive.token_number || formatBillNumber(existingActive)}). Showing your live Pickup Pass.`
+          );
+          setShowCartSheet(false);
+          setView('TRACKER');
+          return;
+        }
+
+        const requireAdminApproval =
+          (cafe.settings.onlineTakeawayApprovalMode ?? 'ADMIN_APPROVAL') ===
+          'ADMIN_APPROVAL';
+
+        const { bill } = await placeOrderAtomic({
+          tableId: 'Takeaway',
+          customerName: cleanName,
+          customerPhone: cleanPhone,
+          source: 'ONLINE_TAKEAWAY',
+          cartItems: cart,
+          existingBillId: null,
+          prepaidUpi: false,
+          orderType: 'TAKEAWAY',
+          pickupTimeLabel,
+          pendingApproval: requireAdminApproval,
+          cafeSettings: cafe.settings,
+          guestUid,
+        });
+
+        setActiveTakeawayBillId(bill.bill_id);
+        setMyBillId(bill.bill_id);
+        setTakeawayNotice(null);
+        setCart([]);
+        clearCachedCart(cartStorageKey);
+        setShowCartSheet(false);
+        setShowUpiConfirm(false);
+        setView('TRACKER');
+      } catch {
+        setOrderError(
+          'Could not place takeaway order. Please check your connection and try again.'
+        );
+      } finally {
+        setPlacingOrder(false);
+      }
+      return;
+    }
+
+    setPlacingOrder(true);
     try {
       const existingOpenBillId =
         myBill && myBill.status === 'OPEN' ? myBill.bill_id : null;
@@ -596,6 +868,8 @@ export function CustomerPortal({
         cartItems: cart,
         existingBillId: existingOpenBillId,
         prepaidUpi,
+        cafeSettings: cafe.settings,
+        guestUid,
       });
 
       if (bill.status === 'OPEN') {
@@ -605,7 +879,7 @@ export function CustomerPortal({
       }
       setMyBillId(bill.bill_id);
       setCart([]);
-      clearCachedCart(tableId);
+      clearCachedCart(cartStorageKey);
       setShowCartSheet(false);
       setShowUpiConfirm(false);
       setView('TRACKER');
@@ -618,6 +892,11 @@ export function CustomerPortal({
 
   const handlePlaceOrderClick = () => {
     if (!cafe || cart.length === 0) return;
+    if (takeawayMode) {
+      // Pay at counter only for public online takeaways
+      void executeOrderPlacement(false);
+      return;
+    }
     const isAddon = Boolean(myBill && myBill.status === 'OPEN');
     if (cafe.settings.paymentMode === 'PREPAID_UPI_DEMO' && !isAddon) {
       setShowUpiConfirm(true);
@@ -629,13 +908,18 @@ export function CustomerPortal({
   const handleServiceRequest = async (type: ServiceRequestType, label: string) => {
     setSendingService(type);
     try {
-      await createServiceRequest({
+      const { alreadyPending } = await createServiceRequest({
         tableId,
         billId: myBillId,
         customerName: myBill?.customer_name || guestName || 'Guest',
         type,
+        guestUid,
       });
-      setServiceToast(`${label} request sent to staff.`);
+      setServiceToast(
+        alreadyPending
+          ? 'Already sent — staff have been notified'
+          : `${label} request sent to staff.`
+      );
       window.setTimeout(() => setServiceToast(null), 3500);
     } finally {
       setSendingService(null);
@@ -648,7 +932,7 @@ export function CustomerPortal({
         <div className="text-center space-y-2.5">
           <div className="w-8 h-8 rounded-full border-2 border-[#9A4D1A] border-t-transparent animate-spin mx-auto" />
           <p className="text-sm font-medium text-[#6E6359]">
-            Loading menu for {tableId}...
+            {takeawayMode ? 'Loading takeaway menu...' : `Loading menu for ${tableId}...`}
           </p>
         </div>
       </div>
@@ -656,38 +940,59 @@ export function CustomerPortal({
   }
 
   // =========================================================================
-  // VIEW 1: FIRST-TIME MOBILE WELCOME GATE (Saved permanently in mobile cache)
+  // VIEW 1: FIRST-TIME MOBILE WELCOME GATE (Dine-In QR only)
   // =========================================================================
-  if (view === 'ENTRY') {
+  if (view === 'ENTRY' && !takeawayMode) {
     const cachedExists = Boolean(getCachedCustomerProfile());
+    const logoUrl = cafe.settings.logoUrl?.trim() || '';
+    const showLogoImg = Boolean(logoUrl) && !logoFailed;
+    const cafeInitials = getCafeInitials(cafe.settings.cafeName);
+
     return (
-      <div className="min-h-screen bg-[#F7F5F0] flex flex-col justify-center items-center px-4 py-8">
-        <div className="w-full max-w-md bg-white rounded-2xl border border-[#E7E2D8] p-6 sm:p-7 shadow-xs">
-          <div className="flex items-start justify-between gap-3 pb-5 border-b border-[#EAE4D9]">
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-[#9A4D1A]">
-                {cachedExists ? 'Daily Table Verification' : 'Welcome'}
-              </p>
-              <h1 className="text-2xl font-bold text-[#1C1613] mt-0.5 leading-tight">
-                {cafe.settings.cafeName}
-              </h1>
-              <p className="text-xs text-[#6E6359] mt-1">{cafe.settings.tagline}</p>
+      <div className="min-h-screen bg-[#F7F5F0] flex flex-col justify-center items-center px-4 py-5 sm:py-8">
+        <div className="w-full max-w-md bg-white rounded-3xl border border-[#E7E2D8] overflow-hidden shadow-sm">
+          {/* Warm Branded Coffee Hospitality Header Strip */}
+          <div className="bg-[#241A15] text-white px-5 py-4 sm:px-6 sm:py-5 space-y-3.5">
+            <div className="flex items-center gap-3.5">
+              {showLogoImg ? (
+                <img
+                  src={logoUrl}
+                  alt={cafe.settings.cafeName}
+                  onError={() => setLogoFailed(true)}
+                  className="w-12 h-12 rounded-2xl object-cover border border-white/15 bg-white/10 shrink-0"
+                />
+              ) : (
+                <div className="w-12 h-12 rounded-full bg-brand-accent border border-white/25 text-white font-display font-bold text-base tracking-wide flex items-center justify-center shrink-0">
+                  {cafeInitials}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <h1 className="font-display text-xl sm:text-2xl font-bold text-white leading-tight truncate">
+                  {cafe.settings.cafeName}
+                </h1>
+                {cafe.settings.tagline && (
+                  <p className="text-xs text-[#E4D8CC] mt-0.5 line-clamp-1">
+                    {cafe.settings.tagline}
+                  </p>
+                )}
+              </div>
             </div>
-            <div className="px-3.5 py-2 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] text-center shrink-0">
-              <span className="block text-[10px] font-medium text-[#9A4D1A]">
-                Table
+
+            <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-white/10">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-[#9A4D1A]/35 border border-[#E6A774]/40 text-xs font-semibold text-[#FDE8D5] whitespace-nowrap tabular-nums">
+                Seated at Table {tableId}
               </span>
-              <span className="block font-mono text-lg font-bold text-[#1C1613] tabular-nums">
-                {tableId}
+              <span className="text-xs font-medium text-[#D6C6B8] truncate">
+                {cachedExists ? 'Daily PIN Verification' : 'Quick Table Check-In'}
               </span>
             </div>
           </div>
 
-          <form onSubmit={handleEntrySubmit} className="mt-5 space-y-4">
+          <form onSubmit={handleEntrySubmit} className="p-5 sm:p-6 space-y-3.5">
             <div>
               <label
                 htmlFor="guest-name"
-                className="block text-sm font-medium text-[#1C1613] mb-1.5"
+                className="block text-sm font-medium text-[#1C1613] mb-1"
               >
                 Your Name
               </label>
@@ -699,14 +1004,14 @@ export function CustomerPortal({
                 value={guestName}
                 onChange={(e) => setGuestName(e.target.value)}
                 placeholder="Enter your name"
-                className="w-full min-h-[48px] px-4 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-base text-[#1C1613] placeholder-[#9B9084] focus:border-[#9A4D1A] focus:bg-white outline-none transition-colors"
+                className="w-full min-h-[46px] px-4 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-base text-[#1C1613] placeholder-[#9B9084] focus:border-[#9A4D1A] focus:bg-white outline-none transition-colors"
               />
             </div>
 
             <div>
               <label
                 htmlFor="guest-phone"
-                className="block text-sm font-medium text-[#1C1613] mb-1.5"
+                className="block text-sm font-medium text-[#1C1613] mb-1"
               >
                 Mobile Number
               </label>
@@ -722,9 +1027,9 @@ export function CustomerPortal({
                   setGuestPhone(e.target.value.replace(/\D/g, '').slice(0, 10))
                 }
                 placeholder="10-digit mobile number"
-                className="w-full min-h-[48px] px-4 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-base text-[#1C1613] placeholder-[#9B9084] focus:border-[#9A4D1A] focus:bg-white outline-none transition-colors tabular-nums"
+                className="w-full min-h-[46px] px-4 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-base text-[#1C1613] placeholder-[#9B9084] focus:border-[#9A4D1A] focus:bg-white outline-none transition-colors tabular-nums"
               />
-              <p className="text-[11px] text-[#6E6359] mt-1">
+              <p className="text-xs text-[#6E6359] mt-1">
                 Saved on your phone so you won’t be asked again on future visits.
               </p>
             </div>
@@ -733,7 +1038,7 @@ export function CustomerPortal({
               <div>
                 <label
                   htmlFor="table-pin"
-                  className="block text-sm font-medium text-[#1C1613] mb-1.5"
+                  className="block text-sm font-medium text-[#1C1613] mb-1"
                 >
                   4-Digit Daily Table PIN
                 </label>
@@ -748,7 +1053,7 @@ export function CustomerPortal({
                     setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
                   }
                   placeholder="Enter today’s PIN"
-                  className="w-full min-h-[48px] px-4 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-base tracking-[0.25em] text-[#1C1613] focus:border-[#9A4D1A] focus:bg-white outline-none tabular-nums"
+                  className="w-full min-h-[46px] px-4 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-base tracking-[0.25em] text-[#1C1613] focus:border-[#9A4D1A] focus:bg-white outline-none tabular-nums"
                 />
               </div>
             )}
@@ -761,7 +1066,7 @@ export function CustomerPortal({
 
             <button
               type="submit"
-              className="w-full min-h-[50px] rounded-xl bg-[#1C1613] hover:bg-[#322721] text-white font-semibold text-sm transition-transform active:scale-[0.98]"
+              className="w-full min-h-[48px] rounded-xl bg-brand-accent text-white font-semibold text-sm transition-transform active:scale-[0.98]"
             >
               Continue to Menu
             </button>
@@ -783,6 +1088,10 @@ export function CustomerPortal({
     const hasReviewUrl =
       reviewUrl.startsWith('https://') || reviewUrl.startsWith('http://');
     const parcelCharge = roundMoney(Math.max(0, myBill.parcel_charge || 0));
+    const billTaxCfg = resolveBillTaxConfig(myBill, cafe.settings);
+    const halfGstLabel = formatHalfGstRate(billTaxCfg.gstRatePercent);
+    const primaryInvoiceLabel = formatPrimaryInvoiceNumber(myBill);
+    const billTaxableVal = getBillTaxableValue(myBill);
 
     // Celebratory Post-Payment "Thank You for Visiting!" Screen + Google Review Nudge
     if (isPaid) {
@@ -794,11 +1103,14 @@ export function CustomerPortal({
                 <h1 className="text-sm font-bold text-[#1C1613] truncate">
                   {cafe.settings.cafeName}
                 </h1>
-                <p className="text-[11px] text-[#6E6359] truncate">
+                <p className="text-xs text-[#6E6359] truncate">
                   {myBill.token_number
-                    ? `Takeaway ${myBill.token_number}`
+                    ? `PARCEL ${myBill.token_number}`
                     : `Table ${myBill.table_id}`}{' '}
-                  · <span className="font-mono">{myBill.bill_id}</span>
+                  ·{' '}
+                  <span className="font-mono whitespace-nowrap tabular-nums">
+                    {primaryInvoiceLabel}
+                  </span>
                 </p>
               </div>
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#ECFDF5] border border-emerald-200 text-xs font-bold text-[#15803D] shrink-0">
@@ -832,7 +1144,7 @@ export function CustomerPortal({
               {/* Payment Summary Strip */}
               <div className="rounded-2xl bg-[#FAF8F4] border border-[#EAE4D9] p-4 grid grid-cols-2 gap-3 text-left">
                 <div>
-                  <span className="block text-[11px] font-medium text-[#6E6359]">
+                  <span className="block text-xs font-medium text-[#6E6359]">
                     Final Paid Amount
                   </span>
                   <span className="font-mono text-xl font-bold text-[#1C1613] tabular-nums">
@@ -840,7 +1152,7 @@ export function CustomerPortal({
                   </span>
                 </div>
                 <div className="text-right">
-                  <span className="block text-[11px] font-medium text-[#6E6359]">
+                  <span className="block text-xs font-medium text-[#6E6359]">
                     Payment Mode
                   </span>
                   <span className="text-xs sm:text-sm font-bold text-[#15803D] break-words">
@@ -853,8 +1165,8 @@ export function CustomerPortal({
                       ? `Token ${myBill.token_number}`
                       : `Table ${myBill.table_id}`}
                   </span>
-                  <span className="font-mono font-semibold text-[#1C1613]">
-                    Bill #{myBill.bill_id}
+                  <span className="font-mono font-semibold text-[#1C1613] whitespace-nowrap tabular-nums">
+                    {myBill.invoice_number ? primaryInvoiceLabel : `Bill ${primaryInvoiceLabel}`}
                   </span>
                 </div>
               </div>
@@ -865,7 +1177,7 @@ export function CustomerPortal({
                   href={reviewUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="w-full min-h-[54px] px-5 rounded-2xl bg-[#9A4D1A] hover:bg-[#7F3D13] active:scale-[0.99] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-md transition-transform"
+                  className="w-full min-h-[54px] px-5 rounded-2xl bg-brand-accent active:scale-[0.99] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-md transition-transform"
                 >
                   <Star className="w-5 h-5 fill-amber-300 text-amber-300 shrink-0" />
                   <span>Loved it? Rate us on Google ⭐</span>
@@ -883,7 +1195,7 @@ export function CustomerPortal({
                 className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F4] transition-colors"
               >
                 <div className="flex items-center gap-2.5">
-                  <Receipt className="w-4 h-4 text-[#9A4D1A]" />
+                  <Receipt className="w-4 h-4 text-brand-accent" />
                   <span className="text-sm font-bold text-[#1C1613]">
                     View Paid Receipt ({activeItems.reduce((s, i) => s + i.quantity, 0)} items)
                   </span>
@@ -905,6 +1217,11 @@ export function CustomerPortal({
                             {item.quantity}×
                           </span>
                           {item.name}
+                          {item.taxExempt && billTaxCfg.taxMode !== 'NONE' && (
+                            <span className="ml-1.5 text-[11px] font-medium text-[#6E6359]">
+                              (0% GST)
+                            </span>
+                          )}
                         </span>
                         <span className="font-mono tabular-nums text-[#1C1613] shrink-0">
                           {formatINR(item.unit_price * item.quantity)}
@@ -935,18 +1252,35 @@ export function CustomerPortal({
                         </span>
                       </div>
                     )}
-                    <div className="flex justify-between">
-                      <span>CGST (2.5%)</span>
-                      <span className="font-mono tabular-nums">
-                        {formatINR(myBill.cgst_amount)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>SGST (2.5%)</span>
-                      <span className="font-mono tabular-nums">
-                        {formatINR(myBill.sgst_amount)}
-                      </span>
-                    </div>
+                    {billTaxCfg.taxMode === 'INCLUSIVE' && (
+                      <div className="flex justify-between">
+                        <span>Taxable Value</span>
+                        <span className="font-mono tabular-nums">
+                          {formatINR(billTaxableVal)}
+                        </span>
+                      </div>
+                    )}
+                    {billTaxCfg.taxMode !== 'NONE' && (
+                      <>
+                        <div className="flex justify-between">
+                          <span>CGST ({halfGstLabel})</span>
+                          <span className="font-mono tabular-nums">
+                            {formatINR(myBill.cgst_amount)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>SGST ({halfGstLabel})</span>
+                          <span className="font-mono tabular-nums">
+                            {formatINR(myBill.sgst_amount)}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                    {billTaxCfg.taxMode === 'INCLUSIVE' && (
+                      <p className="text-[11px] text-[#6E6359] pt-0.5">
+                        {getInclusiveTaxBannerText(billTaxCfg)}
+                      </p>
+                    )}
                     <div className="flex justify-between text-base font-bold text-[#1C1613] pt-2 border-t border-[#EAE4D9]">
                       <span>Total Paid</span>
                       <span className="font-mono tabular-nums">
@@ -971,23 +1305,372 @@ export function CustomerPortal({
       );
     }
 
+    // Dedicated Public Takeaway Pickup Pass Tracker (PENDING_APPROVAL / OPEN / CANCELLED)
+    if (takeawayMode || isOnlineTakeawayOrder(myBill)) {
+      const isPendingApproval = myBill.status === 'PENDING_APPROVAL';
+      const isCancelled = myBill.status === 'CANCELLED';
+      const allKotsReady =
+        myBill.status === 'OPEN' &&
+        myKots.length > 0 &&
+        myKots.every((k) => k.status === 'FINISHED');
+      const tokenText = myBill.token_number
+        ? `TOKEN ${myBill.token_number}`
+        : formatBillNumber(myBill);
+      const callHref = sanitizeTelHref(cafe.settings.storePhone || cafe.settings.phone);
+      const mapsHref = sanitizeHttpUrl(cafe.settings.googleMapsUrl);
+
+      return (
+        <div className="min-h-screen bg-[#F7F5F0] pb-16">
+          <header className="sticky top-0 z-30 bg-[#F7F5F0]/95 backdrop-blur-md border-b border-[#E7E2D8]">
+            <div className="max-w-xl mx-auto px-4 min-h-[56px] py-1.5 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <h1 className="text-sm font-bold text-[#1C1613] truncate">
+                  {cafe.settings.cafeName}
+                </h1>
+                <p className="text-xs text-[#6E6359] truncate">
+                  Takeaway Pickup Pass ·{' '}
+                  <span className="font-mono tabular-nums whitespace-nowrap">
+                    {formatBillNumber(myBill)}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setView('MENU')}
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-semibold text-[#9A4D1A] whitespace-nowrap shrink-0"
+              >
+                View Menu
+              </button>
+            </div>
+          </header>
+
+          <main className="max-w-xl mx-auto px-4 py-5 space-y-4">
+            {takeawayNotice && (
+              <div className="rounded-xl bg-[#FFFBEB] border border-amber-300 px-4 py-3 text-xs font-medium text-[#92400E]">
+                {takeawayNotice}
+              </div>
+            )}
+
+            {/* High-Contrast Takeaway Pickup Pass Hero */}
+            <section className="bg-white rounded-3xl border border-[#E7E2D8] overflow-hidden shadow-sm">
+              <div
+                className={`px-5 py-5 text-white ${
+                  isCancelled
+                    ? 'bg-[#3F3A36]'
+                    : allKotsReady
+                    ? 'bg-[#15803D]'
+                    : isPendingApproval
+                    ? 'bg-[#92400E]'
+                    : 'bg-[#241A15]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-white/80">
+                    Takeaway Pickup Pass
+                  </span>
+                  <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-white/15 tabular-nums whitespace-nowrap">
+                    {formatBillNumber(myBill)}
+                  </span>
+                </div>
+
+                <div className="mt-3 flex items-end justify-between gap-3">
+                  <div>
+                    <p className="font-mono text-3xl sm:text-4xl font-bold tracking-tight tabular-nums whitespace-nowrap">
+                      {tokenText}
+                    </p>
+                    <p className="text-xs text-white/85 mt-1">
+                      {myBill.customer_name}
+                      {myBill.pickup_time_label ? ` · Pickup: ${myBill.pickup_time_label}` : ''}
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className="block text-[11px] text-white/75">Pay at Counter</span>
+                    <span className="font-mono text-xl font-bold tabular-nums">
+                      {formatINR(myBill.total)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* State-Aware Live Status Strip */}
+              <div className="p-4 sm:p-5 space-y-3">
+                {isPendingApproval && (
+                  <div className="rounded-2xl bg-[#FFFBEB] border border-amber-200 p-4 flex items-start gap-3">
+                    <Clock className="w-5 h-5 text-[#B45309] shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-[#92400E]">
+                        Waiting for Cafe Confirmation
+                      </p>
+                      <p className="text-xs text-[#78350F] leading-relaxed">
+                        The cafe is confirming your takeaway order. Keep this page open — your token status updates automatically.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {allKotsReady && (
+                  <div className="rounded-2xl bg-[#ECFDF5] border border-emerald-200 p-4 flex items-start gap-3">
+                    <PackageCheck className="w-5 h-5 text-[#15803D] shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-[#14532D]">
+                        Ready for Pickup!
+                      </p>
+                      <p className="text-xs text-[#166534] leading-relaxed">
+                        Show <strong className="font-mono">{tokenText}</strong> at the counter and pay{' '}
+                        <strong className="font-mono">{formatINR(myBill.total)}</strong> to collect your parcel.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {myBill.status === 'OPEN' && !allKotsReady && (
+                  <div className="rounded-2xl bg-[#FAF3EC] border border-[#EBD8C3] p-4 flex items-start gap-3">
+                    <ChefHat className="w-5 h-5 text-[#9A4D1A] shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-[#1C1613]">
+                        Order Confirmed — Being Prepared
+                      </p>
+                      <p className="text-xs text-[#6E6359] leading-relaxed">
+                        Pay <strong className="font-mono text-[#1C1613]">{formatINR(myBill.total)}</strong> at the counter upon pickup and show{' '}
+                        <strong className="font-mono text-[#1C1613]">{tokenText}</strong>.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {isCancelled && (
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 p-4 space-y-3">
+                    <div className="flex items-start gap-3">
+                      <XCircle className="w-5 h-5 text-[#B91C1C] shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="text-sm font-bold text-[#991B1B]">
+                          Order Cancelled
+                        </p>
+                        <p className="text-xs text-[#7F1D1D] leading-relaxed">
+                          {myBill.cancel_reason ||
+                            'This takeaway order was cancelled by the cafe.'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleStartFreshOrderAfterPaid}
+                      className="w-full min-h-[46px] rounded-xl bg-[#1C1613] hover:bg-[#322721] text-white text-sm font-bold"
+                    >
+                      Start a New Order
+                    </button>
+                  </div>
+                )}
+
+                {/* Optional Call Cafe & Get Directions actions */}
+                {(callHref || mapsHref) && (
+                  <div
+                    className={`grid gap-2 pt-1 ${
+                      callHref && mapsHref ? 'grid-cols-2' : 'grid-cols-1'
+                    }`}
+                  >
+                    {callHref && (
+                      <a
+                        href={callHref}
+                        className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
+                      >
+                        <Phone className="w-3.5 h-3.5 text-[#9A4D1A]" />
+                        <span>Call Cafe</span>
+                      </a>
+                    )}
+                    {mapsHref && (
+                      <a
+                        href={mapsHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
+                      >
+                        <MapPin className="w-3.5 h-3.5 text-[#9A4D1A]" />
+                        <span>Get Directions</span>
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Live KOT Progress Cards (only when OPEN & dispatched to Kitchen/Bar) */}
+            {myBill.status === 'OPEN' && myKots.length > 0 && (
+              <section className="space-y-3">
+                <h3 className="text-sm font-bold text-[#1C1613]">
+                  Preparation Status
+                </h3>
+                {myKots.map((kot) => {
+                  const stepIdx =
+                    kot.status === 'PENDING' ? 0 : kot.status === 'PREPARING' ? 1 : 2;
+                  const steps = ['Received', 'Preparing', 'Ready'];
+                  const estMins = getStationPrepEstimateMins(
+                    kot.station,
+                    todaySummary,
+                    cafe.settings
+                  );
+                  return (
+                    <div
+                      key={kot.kot_id}
+                      className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {kot.station === 'BARISTA' ? (
+                              <Coffee className="w-4 h-4 text-[#9A4D1A] shrink-0" />
+                            ) : (
+                              <ChefHat className="w-4 h-4 text-[#1C1613] shrink-0" />
+                            )}
+                            <span className="text-sm font-semibold text-[#1C1613]">
+                              {kot.station === 'BARISTA' ? 'Beverage Bar' : 'Kitchen'}
+                            </span>
+                          </div>
+                          <span
+                            className={`text-xs font-bold shrink-0 ${
+                              stepIdx === 2
+                                ? 'text-[#15803D]'
+                                : stepIdx === 1
+                                ? 'text-[#B45309]'
+                                : 'text-[#6E6359]'
+                            }`}
+                          >
+                            {steps[stepIdx]}
+                          </span>
+                        </div>
+                        {kot.status === 'FINISHED' ? (
+                          <p className="text-xs font-semibold text-[#15803D] flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>Packed &amp; ready for pickup</span>
+                          </p>
+                        ) : (
+                          <p className="text-xs text-[#6E6359] flex items-center gap-1.5 tabular-nums">
+                            <Clock className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
+                            <span>
+                              {kot.station === 'BARISTA' ? 'Barista' : 'Kitchen'} · Usually
+                              ready in ~{estMins} mins
+                            </span>
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2">
+                        {steps.map((label, idx) => {
+                          const done = idx <= stepIdx;
+                          return (
+                            <div key={label} className="space-y-1">
+                              <div
+                                className={`h-1.5 rounded-full ${
+                                  done
+                                    ? stepIdx === 2
+                                      ? 'bg-[#15803D]'
+                                      : 'bg-[#9A4D1A]'
+                                    : 'bg-[#EAE4D9]'
+                                }`}
+                              />
+                              <span
+                                className={`block text-xs ${
+                                  done ? 'font-semibold text-[#1C1613]' : 'text-[#8C8277]'
+                                }`}
+                              >
+                                {label}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+
+            {/* Order Summary & Pay-at-Counter Breakdown */}
+            <section className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#1C1613]">Order Summary</h3>
+                <span className="text-xs font-semibold text-[#6E6359]">
+                  Pay at counter upon pickup
+                </span>
+              </div>
+              <div className="space-y-1.5 text-sm">
+                {activeItems.map((item) => (
+                  <div key={item.uid} className="flex justify-between gap-3">
+                    <span className="text-[#1C1613]">
+                      <span className="font-mono tabular-nums mr-1.5 text-[#6E6359]">
+                        {item.quantity}×
+                      </span>
+                      {item.name}
+                      {item.taxExempt && billTaxCfg.taxMode !== 'NONE' && (
+                        <span className="ml-1.5 text-[11px] font-medium text-[#6E6359]">
+                          (0% GST)
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-mono tabular-nums text-[#1C1613] shrink-0">
+                      {formatINR(item.unit_price * item.quantity)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div className="pt-2.5 border-t border-[#EAE4D9] space-y-1 text-xs text-[#6E6359]">
+                <div className="flex justify-between">
+                  <span>Subtotal</span>
+                  <span className="font-mono tabular-nums">{formatINR(myBill.subtotal)}</span>
+                </div>
+                {parcelCharge > 0 && (
+                  <div className="flex justify-between">
+                    <span>Parcel Packaging Charge</span>
+                    <span className="font-mono tabular-nums">{formatINR(parcelCharge)}</span>
+                  </div>
+                )}
+                {billTaxCfg.taxMode === 'INCLUSIVE' && (
+                  <p className="text-[11px] text-[#6E6359] pt-0.5">
+                    {getInclusiveTaxBannerText(billTaxCfg)}
+                  </p>
+                )}
+                {billTaxCfg.taxMode === 'EXCLUSIVE' && (
+                  <>
+                    <div className="flex justify-between">
+                      <span>CGST ({halfGstLabel})</span>
+                      <span className="font-mono tabular-nums">{formatINR(myBill.cgst_amount)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>SGST ({halfGstLabel})</span>
+                      <span className="font-mono tabular-nums">{formatINR(myBill.sgst_amount)}</span>
+                    </div>
+                  </>
+                )}
+                <div className="flex justify-between text-base font-bold text-[#1C1613] pt-2 border-t border-[#EAE4D9]">
+                  <span>Total Payable at Counter</span>
+                  <span className="font-mono tabular-nums">{formatINR(myBill.total)}</span>
+                </div>
+              </div>
+            </section>
+          </main>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen bg-[#F7F5F0] pb-24">
         <header className="sticky top-0 z-30 bg-[#F7F5F0]/95 backdrop-blur-md border-b border-[#E7E2D8]">
-          <div className="max-w-3xl mx-auto px-4 h-[52px] flex items-center justify-between gap-3">
-            <div className="min-w-0">
+          <div className="max-w-3xl mx-auto px-4 min-h-[56px] py-1.5 flex items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
               <h1 className="text-sm font-bold text-[#1C1613] truncate">
                 {cafe.settings.cafeName}
               </h1>
-              <p className="text-[11px] text-[#6E6359] truncate">
+              <p className="text-xs text-[#6E6359] truncate">
                 Table {myBill.table_id} · {myBill.customer_name} ·{' '}
-                <span className="font-mono">{myBill.bill_id}</span>
+                <span className="font-mono whitespace-nowrap tabular-nums">
+                  {formatBillNumber(myBill)}
+                </span>
               </p>
             </div>
             <button
               type="button"
               onClick={() => setView('MENU')}
-              className="min-h-[38px] px-3 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-semibold text-[#9A4D1A] whitespace-nowrap shrink-0"
+              className="min-h-[44px] px-3.5 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-semibold text-[#9A4D1A] whitespace-nowrap shrink-0"
             >
               View Menu
             </button>
@@ -1012,7 +1695,7 @@ export function CustomerPortal({
                 </h2>
               </div>
               <div className="text-right shrink-0">
-                <span className="block text-[11px] text-[#6E6359]">Bill Total</span>
+                <span className="block text-xs text-[#6E6359]">Bill Total</span>
                 <span className="font-mono text-xl font-bold text-[#1C1613] tabular-nums">
                   {formatINR(myBill.total)}
                 </span>
@@ -1067,7 +1750,7 @@ export function CustomerPortal({
                     <p className="text-sm font-bold text-[#1C1613] truncate">
                       Pay via UPI ({formatINR(myBill.total)})
                     </p>
-                    <p className="text-[11px] text-[#6E6359] truncate">
+                    <p className="text-xs text-[#6E6359] truncate">
                       1-tap GPay / PhonePe / Paytm or tablemate QR scan
                     </p>
                   </div>
@@ -1085,7 +1768,7 @@ export function CustomerPortal({
                     upiId={cafe.settings.upiId!}
                     payeeName={getEffectiveUpiPayeeName(cafe.settings)}
                     amount={myBill.total}
-                    billId={myBill.bill_id}
+                    billId={formatBillNumber(myBill)}
                     heading="Dynamic UPI Payment QR"
                     showDeepLinkButton
                     helperNote="After paying, show the UPI confirmation screen at the counter to close your bill."
@@ -1104,41 +1787,63 @@ export function CustomerPortal({
               const stepIdx =
                 kot.status === 'PENDING' ? 0 : kot.status === 'PREPARING' ? 1 : 2;
               const steps = ['Received', 'Preparing', 'Ready'];
+              const estMins = getStationPrepEstimateMins(
+                kot.station,
+                todaySummary,
+                cafe.settings
+              );
               return (
                 <div
                   key={kot.kot_id}
                   className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-3"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      {kot.station === 'BARISTA' ? (
-                        <Coffee className="w-4 h-4 text-[#9A4D1A] shrink-0" />
-                      ) : (
-                        <ChefHat className="w-4 h-4 text-[#1C1613] shrink-0" />
-                      )}
-                      <span className="text-sm font-semibold text-[#1C1613]">
-                        {kot.station === 'BARISTA' ? 'Beverage Bar' : 'Kitchen'}
-                      </span>
-                      <span className="text-xs text-[#6E6359] font-mono">
-                        · {kot.kot_id}
-                      </span>
-                      {kot.is_addon && (
-                        <span className="text-[11px] font-semibold text-[#C2410C]">
-                          · Add-On
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {kot.station === 'BARISTA' ? (
+                          <Coffee className="w-4 h-4 text-[#9A4D1A] shrink-0" />
+                        ) : (
+                          <ChefHat className="w-4 h-4 text-[#1C1613] shrink-0" />
+                        )}
+                        <span className="text-sm font-semibold text-[#1C1613]">
+                          {kot.station === 'BARISTA' ? 'Beverage Bar' : 'Kitchen'}
                         </span>
-                      )}
+                        <span className="text-xs text-[#6E6359] font-mono">
+                          · {kot.kot_id}
+                        </span>
+                        {kot.is_addon && (
+                          <span className="text-xs font-semibold text-[#C2410C]">
+                            · Add-On
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className={`text-xs font-bold shrink-0 ${
+                          stepIdx === 2
+                            ? 'text-[#15803D]'
+                            : stepIdx === 1
+                            ? 'text-[#B45309]'
+                            : 'text-[#6E6359]'
+                        }`}
+                      >
+                        {steps[stepIdx]}
+                      </span>
                     </div>
-                    <span
-                      className={`text-xs font-bold ${
-                        stepIdx === 2
-                          ? 'text-[#15803D]'
-                          : stepIdx === 1
-                          ? 'text-[#B45309]'
-                          : 'text-[#6E6359]'
-                      }`}
-                    >
-                      {steps[stepIdx]}
-                    </span>
+
+                    {kot.status === 'FINISHED' ? (
+                      <p className="text-xs font-semibold text-[#15803D] flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Ready to serve</span>
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[#6E6359] flex items-center gap-1.5 tabular-nums">
+                        <Clock className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
+                        <span>
+                          {kot.station === 'BARISTA' ? 'Barista' : 'Kitchen'} · Usually
+                          ready in ~{estMins} mins
+                        </span>
+                      </p>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
@@ -1156,7 +1861,7 @@ export function CustomerPortal({
                             }`}
                           />
                           <span
-                            className={`block text-[11px] ${
+                            className={`block text-xs ${
                               done ? 'font-semibold text-[#1C1613]' : 'text-[#8C8277]'
                             }`}
                           >
@@ -1208,6 +1913,11 @@ export function CustomerPortal({
                       {item.quantity}×
                     </span>
                     {item.name}
+                    {item.taxExempt && billTaxCfg.taxMode !== 'NONE' && (
+                      <span className="ml-1.5 text-[11px] font-medium text-[#6E6359]">
+                        (0% GST)
+                      </span>
+                    )}
                   </span>
                   <span className="font-mono tabular-nums text-[#1C1613] shrink-0">
                     {formatINR(item.unit_price * item.quantity)}
@@ -1234,14 +1944,23 @@ export function CustomerPortal({
                   </span>
                 </div>
               )}
-              <div className="flex justify-between">
-                <span>CGST (2.5%)</span>
-                <span className="font-mono tabular-nums">{formatINR(myBill.cgst_amount)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>SGST (2.5%)</span>
-                <span className="font-mono tabular-nums">{formatINR(myBill.sgst_amount)}</span>
-              </div>
+              {billTaxCfg.taxMode === 'INCLUSIVE' && (
+                <p className="text-[11px] text-[#6E6359] pt-0.5">
+                  {getInclusiveTaxBannerText(billTaxCfg)}
+                </p>
+              )}
+              {billTaxCfg.taxMode === 'EXCLUSIVE' && (
+                <>
+                  <div className="flex justify-between">
+                    <span>CGST ({halfGstLabel})</span>
+                    <span className="font-mono tabular-nums">{formatINR(myBill.cgst_amount)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>SGST ({halfGstLabel})</span>
+                    <span className="font-mono tabular-nums">{formatINR(myBill.sgst_amount)}</span>
+                  </div>
+                </>
+              )}
               <div className="flex justify-between text-base font-bold text-[#1C1613] pt-2 border-t border-[#EAE4D9]">
                 <span>Total</span>
                 <span className="font-mono tabular-nums">{formatINR(myBill.total)}</span>
@@ -1256,7 +1975,7 @@ export function CustomerPortal({
             <button
               type="button"
               onClick={() => setView('MENU')}
-              className="w-full min-h-[48px] rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md transition-transform active:scale-[0.98]"
+              className="w-full min-h-[48px] rounded-xl bg-brand-accent text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md transition-transform active:scale-[0.98]"
             >
               <Plus className="w-4 h-4" />
               <span>Order Add-Ons (Same Bill)</span>
@@ -1270,57 +1989,81 @@ export function CustomerPortal({
   // =========================================================================
   // VIEW 3: MOBILE-OPTIMIZED MENU (Category Photo Banners + Compact Rows + Menu FAB)
   // =========================================================================
-  const hasOpenBill = Boolean(myBill && myBill.status === 'OPEN');
+  const hasOpenBill = !takeawayMode && Boolean(myBill && myBill.status === 'OPEN');
+  const hasActiveTakeaway =
+    takeawayMode &&
+    Boolean(
+      myBill &&
+        (myBill.status === 'PENDING_APPROVAL' || myBill.status === 'OPEN')
+    );
+  const orderingDisabled = takeawayPaused;
+  const hasBottomStickyBar = (!orderingDisabled && cartSummary.count > 0) || takeawayPaused;
 
   return (
-    <div className="min-h-screen bg-[#F7F5F0] pb-28">
-      {/* Row 1: Slim Sticky Top Header (52px) */}
+    <div className={`min-h-screen bg-[#F7F5F0] ${hasBottomStickyBar ? 'pb-36' : 'pb-28'}`}>
+      {/* Row 1: Slim Sticky Top Header */}
       <header className="sticky top-0 z-30 bg-[#F7F5F0]/95 backdrop-blur-md border-b border-[#E7E2D8]">
-        <div className="max-w-4xl mx-auto px-3.5 h-[52px] flex items-center justify-between gap-2">
-          <div className="min-w-0 flex items-center gap-2">
+        <div className="max-w-4xl mx-auto px-3.5 min-h-[56px] py-1.5 flex items-center justify-between gap-2">
+          <div className="min-w-0 flex-1 flex items-center gap-2">
             <h1 className="text-sm sm:text-base font-bold text-[#1C1613] truncate">
               {cafe.settings.cafeName}
             </h1>
-            {!tableLockedByQr && onChangeTable && !hasOpenBill ? (
+            {takeawayMode ? (
+              <span className="text-xs font-semibold text-brand-accent bg-brand-accent-soft border border-brand-accent-soft px-2 py-0.5 rounded-lg whitespace-nowrap shrink-0">
+                Takeaway
+              </span>
+            ) : !tableLockedByQr && onChangeTable && !hasOpenBill ? (
               <button
                 type="button"
                 onClick={() => setShowTablePicker(true)}
-                className="min-h-[30px] px-2 rounded-lg bg-[#FAF3EC] border border-[#EBD8C3] font-mono text-xs font-bold text-[#9A4D1A] shrink-0"
+                className="min-h-[44px] px-2.5 rounded-lg bg-brand-accent-soft border border-brand-accent-soft font-mono text-xs font-bold text-brand-accent shrink-0"
               >
                 {tableId} ▾
               </button>
             ) : (
-              <span className="font-mono text-xs font-bold text-[#9A4D1A] shrink-0">
+              <span className="font-mono text-xs font-bold text-brand-accent shrink-0">
                 · {tableId}
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {hasOpenBill && (
+          {takeawayMode ? (
+            hasActiveTakeaway && myBill && (
               <button
                 type="button"
                 onClick={() => setView('TRACKER')}
-                className="min-h-[36px] px-3 rounded-xl bg-[#1C1613] text-white text-xs font-semibold whitespace-nowrap"
+                className="min-h-[44px] px-3 rounded-xl bg-[#1C1613] text-white text-xs font-semibold whitespace-nowrap shrink-0"
               >
-                Live Order
+                {myBill.token_number ? `Pass ${myBill.token_number}` : 'Pickup Pass'}
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setEditName(guestName);
-                setEditPhone(guestPhone);
-                setProfileError('');
-                setShowProfileModal(true);
-              }}
-              aria-label="Edit guest details"
-              className="min-h-[36px] px-2.5 rounded-xl border border-[#E2DACD] bg-white text-xs font-medium text-[#1C1613] flex items-center gap-1.5 max-w-[120px]"
-            >
-              <User className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
-              <span className="truncate">{guestName.split(' ')[0] || 'Guest'}</span>
-            </button>
-          </div>
+            )
+          ) : (
+            <div className="flex items-center gap-1.5 shrink-0">
+              {hasOpenBill && (
+                <button
+                  type="button"
+                  onClick={() => setView('TRACKER')}
+                  className="min-h-[44px] px-3 rounded-xl bg-[#1C1613] text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  Live Order
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setEditName(guestName);
+                  setEditPhone(guestPhone);
+                  setProfileError('');
+                  setShowProfileModal(true);
+                }}
+                aria-label="Edit guest details"
+                className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-white text-xs font-medium text-[#1C1613] flex items-center gap-1.5 shrink-0 max-w-[120px]"
+              >
+                <User className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
+                <span className="truncate">{guestName.split(' ')[0] || 'Guest'}</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Row 2: Single Streamlined Search + Veg Filter Bar */}
@@ -1332,14 +2075,14 @@ export function CustomerPortal({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search dishes, biriyani, shakes..."
-              className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-white border border-[#E2DACD] text-sm text-[#1C1613] placeholder-[#8C8277] focus:border-[#9A4D1A] outline-none"
+              className="w-full min-h-[44px] pl-9 pr-3 rounded-xl bg-white border border-[#E2DACD] text-sm text-[#1C1613] placeholder-[#8C8277] focus:border-[#9A4D1A] outline-none"
             />
           </div>
 
           <button
             type="button"
             onClick={() => setVegOnly((v) => !v)}
-            className={`min-h-[42px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+            className={`min-h-[44px] px-3.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
               vegOnly
                 ? 'bg-[#ECFDF5] border-[#15803D] text-[#15803D]'
                 : 'bg-white border-[#E2DACD] text-[#1C1613]'
@@ -1351,12 +2094,49 @@ export function CustomerPortal({
         </div>
       </header>
 
-      {/* Active Open Bill Slim Reminder (when adding on) */}
+      {/* Store Status Guard Banner when Online Takeaway is Paused */}
+      {takeawayPaused && (
+        <div className="max-w-4xl mx-auto px-3.5 pt-3">
+          <div className="rounded-xl bg-[#FFFBEB] border border-amber-300 px-3.5 py-3 flex items-start gap-2.5 text-xs text-[#92400E]">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309]" />
+            <p className="font-medium leading-snug">
+              Online takeaway ordering is currently paused — please order at the counter.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Active Takeaway Pass Reminder */}
+      {hasActiveTakeaway && myBill && (
+        <div className="max-w-4xl mx-auto px-3.5 pt-3">
+          <div className="rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+            <span className="text-[#1C1613] truncate">
+              Active takeaway{' '}
+              <strong className="font-mono whitespace-nowrap tabular-nums">
+                {myBill.token_number ? `TOKEN ${myBill.token_number}` : formatBillNumber(myBill)}
+              </strong>{' '}
+              · {myBill.status === 'PENDING_APPROVAL' ? 'Awaiting confirmation' : 'In kitchen'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setView('TRACKER')}
+              className="font-bold text-[#9A4D1A] whitespace-nowrap shrink-0"
+            >
+              View Pass →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Active Open Bill Slim Reminder (when adding on in Dine-In QR) */}
       {hasOpenBill && myBill && (
         <div className="max-w-4xl mx-auto px-3.5 pt-3">
           <div className="rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
             <span className="text-[#1C1613] truncate">
-              Ordering add-ons for bill <strong className="font-mono">{myBill.bill_id}</strong>
+              Ordering add-ons for bill{' '}
+              <strong className="font-mono whitespace-nowrap tabular-nums">
+                {formatBillNumber(myBill)}
+              </strong>
             </span>
             <button
               type="button"
@@ -1369,8 +2149,117 @@ export function CustomerPortal({
         </div>
       )}
 
-      {/* Main Category Photo Banners + Compact Dish Rows */}
+      {/* Main Bestsellers Strip + Category Photo Banners + Compact Dish Rows */}
       <main className="max-w-4xl mx-auto px-3.5 py-4 space-y-5">
+        {!searchQuery.trim() && bestsellerItems.length > 0 && (
+          <section aria-label="Bestsellers and Chef's Specials" className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Star className="w-4 h-4 text-[#9A4D1A] fill-[#9A4D1A] shrink-0" />
+                <h2 className="text-base font-bold text-[#1C1613] truncate">
+                  Bestsellers
+                </h2>
+              </div>
+              <span className="text-xs text-[#6E6359] whitespace-nowrap tabular-nums">
+                {bestsellerItems.length} chef&apos;s picks
+              </span>
+            </div>
+
+            <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1 -mx-3.5 px-3.5 snap-x">
+              {bestsellerItems.map((item) => {
+                const qtyInCart = getItemCartCount(item.id);
+                const hasMods = item.modifierGroups.length > 0;
+                const firstEntry = cart.find((c) => c.menuItem.id === item.id);
+                const pricing = getEffectiveItemPricing(item, categoryByName, nowClock);
+
+                return (
+                  <article
+                    key={`best-${item.id}`}
+                    className="w-52 sm:w-56 shrink-0 snap-start bg-white rounded-2xl border border-[#E7E2D8] p-3.5 flex flex-col justify-between gap-3 shadow-2xs"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <DietaryMark dietary={item.dietary} />
+                          <span className="text-xs text-[#6E6359] truncate">
+                            {item.category}
+                          </span>
+                        </div>
+                        {pricing.isDiscounted && (
+                          <span className="text-xs font-bold px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[#9A4D1A] shrink-0">
+                            -{pricing.discountPercent}%
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="text-sm font-bold text-[#1C1613] leading-snug line-clamp-2">
+                        {item.name}
+                      </h3>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#F0EBE2]">
+                      <div className="flex items-baseline gap-1.5 min-w-0">
+                        {pricing.isDiscounted ? (
+                          <>
+                            <span className="font-mono text-xs text-[#8C8277] line-through tabular-nums whitespace-nowrap">
+                              {formatINR(pricing.originalPrice)}
+                            </span>
+                            <span className="font-mono text-sm font-bold text-[#9A4D1A] tabular-nums whitespace-nowrap">
+                              {formatINR(pricing.effectivePrice)}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="font-mono text-sm font-bold text-[#1C1613] tabular-nums whitespace-nowrap">
+                            {formatINR(item.price)}
+                          </span>
+                        )}
+                      </div>
+
+                      {!orderingDisabled &&
+                        (qtyInCart === 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => quickAddItem(item)}
+                            className="min-h-[44px] px-4 rounded-xl border border-brand-accent bg-brand-accent-soft text-brand-accent hover:opacity-90 font-bold text-xs whitespace-nowrap shrink-0 transition-opacity"
+                          >
+                            ADD
+                          </button>
+                        ) : (
+                          <div className="min-h-[44px] w-[86px] rounded-xl bg-[#1C1613] text-white flex items-center justify-between px-1 shrink-0">
+                            <button
+                              type="button"
+                              aria-label={`Remove one ${item.name}`}
+                              onClick={() =>
+                                firstEntry && updateCartQty(firstEntry.cartKey, -1)
+                              }
+                              className="w-7 h-10 flex items-center justify-center"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="font-mono text-xs font-bold tabular-nums">
+                              {qtyInCart}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Add one more ${item.name}`}
+                              onClick={() =>
+                                hasMods
+                                  ? setCustomizingItem(item)
+                                  : firstEntry && updateCartQty(firstEntry.cartKey, 1)
+                              }
+                              className="w-7 h-10 flex items-center justify-center"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {activeCategories.length === 0 && scheduledCategories.length === 0 ? (
           <div className="bg-white rounded-2xl border border-[#E7E2D8] p-8 text-center space-y-2.5">
             <Utensils className="w-7 h-7 text-[#8C8277] mx-auto" />
@@ -1429,13 +2318,15 @@ export function CustomerPortal({
                             } ${!item.inStock ? 'opacity-55 bg-[#FAF8F4]' : ''}`}
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2">
-                                <DietaryMark dietary={item.dietary} />
-                                <h3 className="text-[15px] font-semibold text-[#1C1613] leading-snug truncate">
+                              <div className="flex items-start gap-2">
+                                <span className="mt-1 shrink-0">
+                                  <DietaryMark dietary={item.dietary} />
+                                </span>
+                                <h3 className="text-[15px] font-semibold text-[#1C1613] leading-snug line-clamp-2 min-w-0">
                                   {item.name}
                                 </h3>
                                 {item.popular && (
-                                  <span className="text-[11px] font-semibold text-[#9A4D1A] shrink-0">
+                                  <span className="text-xs font-semibold text-[#9A4D1A] shrink-0 mt-0.5">
                                     · Popular
                                   </span>
                                 )}
@@ -1454,7 +2345,7 @@ export function CustomerPortal({
                                     <span className="font-mono text-sm font-bold text-[#9A4D1A] tabular-nums">
                                       {formatINR(pricing.effectivePrice)}
                                     </span>
-                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[#9A4D1A]">
+                                    <span className="text-xs font-bold px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[#9A4D1A]">
                                       -{pricing.discountPercent}%
                                     </span>
                                   </>
@@ -1463,58 +2354,68 @@ export function CustomerPortal({
                                     {formatINR(item.price)}
                                   </span>
                                 )}
-                                {hasMods && (
-                                  <span className="text-[11px] text-[#8C8277]">
+                                {!orderingDisabled && hasMods && (
+                                  <span className="text-xs text-[#8C8277]">
                                     · Customisable
                                   </span>
                                 )}
                               </div>
                             </div>
 
-                            <div className="shrink-0">
-                              {!item.inStock ? (
-                                <span className="min-h-[38px] w-[88px] inline-flex items-center justify-center rounded-xl bg-[#EAE4D9] text-[11px] font-semibold text-[#6E6359]">
-                                  Sold Out
-                                </span>
-                              ) : qtyInCart === 0 ? (
-                                <button
-                                  type="button"
-                                  onClick={() => quickAddItem(item)}
-                                  className="min-h-[42px] w-[88px] rounded-xl border border-[#9A4D1A] bg-[#FAF3EC] active:bg-[#9A4D1A] hover:bg-[#9A4D1A] text-[#9A4D1A] hover:text-white active:text-white font-bold text-xs transition-colors"
-                                >
-                                  ADD
-                                </button>
-                              ) : (
-                                <div className="min-h-[42px] w-[88px] rounded-xl bg-[#1C1613] text-white flex items-center justify-between px-1">
-                                  <button
-                                    type="button"
-                                    aria-label={`Remove one ${item.name}`}
-                                    onClick={() =>
-                                      firstEntry && updateCartQty(firstEntry.cartKey, -1)
-                                    }
-                                    className="w-7 h-9 flex items-center justify-center"
-                                  >
-                                    <Minus className="w-3.5 h-3.5" />
-                                  </button>
-                                  <span className="font-mono text-xs font-bold tabular-nums">
-                                    {qtyInCart}
+                            {orderingDisabled ? (
+                              !item.inStock && (
+                                <div className="shrink-0">
+                                  <span className="min-h-[36px] px-2.5 inline-flex items-center justify-center rounded-xl bg-[#EAE4D9] text-xs font-semibold text-[#6E6359]">
+                                    Sold Out
                                   </span>
+                                </div>
+                              )
+                            ) : (
+                              <div className="shrink-0">
+                                {!item.inStock ? (
+                                  <span className="min-h-[38px] w-[88px] inline-flex items-center justify-center rounded-xl bg-[#EAE4D9] text-xs font-semibold text-[#6E6359]">
+                                    Sold Out
+                                  </span>
+                                ) : qtyInCart === 0 ? (
                                   <button
                                     type="button"
-                                    aria-label={`Add one more ${item.name}`}
-                                    onClick={() =>
-                                      hasMods
-                                        ? setCustomizingItem(item)
-                                        : firstEntry &&
-                                          updateCartQty(firstEntry.cartKey, 1)
-                                    }
-                                    className="w-7 h-9 flex items-center justify-center"
+                                    onClick={() => quickAddItem(item)}
+                                    className="min-h-[44px] w-[88px] rounded-xl border border-brand-accent bg-brand-accent-soft text-brand-accent hover:opacity-90 font-bold text-xs transition-opacity"
                                   >
-                                    <Plus className="w-3.5 h-3.5" />
+                                    ADD
                                   </button>
-                                </div>
-                              )}
-                            </div>
+                                ) : (
+                                  <div className="min-h-[44px] w-[88px] rounded-xl bg-[#1C1613] text-white flex items-center justify-between px-1">
+                                    <button
+                                      type="button"
+                                      aria-label={`Remove one ${item.name}`}
+                                      onClick={() =>
+                                        firstEntry && updateCartQty(firstEntry.cartKey, -1)
+                                      }
+                                      className="w-7 h-10 flex items-center justify-center"
+                                    >
+                                      <Minus className="w-3.5 h-3.5" />
+                                    </button>
+                                    <span className="font-mono text-xs font-bold tabular-nums">
+                                      {qtyInCart}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-label={`Add one more ${item.name}`}
+                                      onClick={() =>
+                                        hasMods
+                                          ? setCustomizingItem(item)
+                                          : firstEntry &&
+                                            updateCartQty(firstEntry.cartKey, 1)
+                                      }
+                                      className="w-7 h-10 flex items-center justify-center"
+                                    >
+                                      <Plus className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </article>
                         );
                       })}
@@ -1573,7 +2474,7 @@ export function CustomerPortal({
                                 : ''}
                             </p>
                           </div>
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-[#EAE4D9] text-[#6E6359] shrink-0">
+                          <span className="text-xs font-semibold px-2 py-0.5 rounded-lg bg-[#EAE4D9] text-[#6E6359] shrink-0">
                             {cat.items.length} {cat.items.length === 1 ? 'dish' : 'dishes'}
                           </span>
                         </div>
@@ -1584,9 +2485,11 @@ export function CustomerPortal({
                               className="px-4 py-2.5 flex items-center justify-between gap-3 opacity-70"
                             >
                               <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-2">
-                                  <DietaryMark dietary={item.dietary} />
-                                  <p className="text-sm font-semibold text-[#1C1613] truncate">
+                                <div className="flex items-start gap-2">
+                                  <span className="mt-1 shrink-0">
+                                    <DietaryMark dietary={item.dietary} />
+                                  </span>
+                                  <p className="text-sm font-semibold text-[#1C1613] leading-snug line-clamp-2">
                                     {item.name}
                                   </p>
                                 </div>
@@ -1597,7 +2500,7 @@ export function CustomerPortal({
                               <button
                                 type="button"
                                 disabled
-                                className="min-h-[36px] px-2.5 rounded-xl bg-[#EAE4D9] text-[11px] font-semibold text-[#6E6359] cursor-not-allowed shrink-0"
+                                className="min-h-[36px] px-2.5 rounded-xl bg-[#EAE4D9] text-xs font-semibold text-[#6E6359] cursor-not-allowed shrink-0"
                               >
                                 Unavailable now
                               </button>
@@ -1612,44 +2515,80 @@ export function CustomerPortal({
             )}
           </>
         )}
+
+        {/* Discreet Staff Login Link in Public Takeaway Footer */}
+        {takeawayMode && (
+          <footer className="pt-4 pb-2 space-y-2 border-t border-[#E7E2D8]">
+            <p className="text-xs text-[#6E6359] flex items-center gap-1.5">
+              <QrCode className="w-3.5 h-3.5 text-[#9A4D1A] shrink-0" />
+              <span>Dining in? Scan the QR code on your table to order at your seat.</span>
+            </p>
+            <div className="flex items-center justify-between gap-3 text-xs text-[#6E6359]">
+              <span className="truncate">{cafe.settings.address || cafe.settings.cafeName}</span>
+              {onOpenStaffGate && (
+                <button
+                  type="button"
+                  onClick={onOpenStaffGate}
+                  className="min-h-[44px] px-3 text-xs font-medium text-[#6E6359] hover:text-[#1C1613] underline-offset-4 hover:underline shrink-0"
+                >
+                  Staff
+                </button>
+              )}
+            </div>
+          </footer>
+        )}
       </main>
 
       {/* Floating Bottom-Right "Menu" Quick-Jump Button (Swiggy/Zomato Signature) */}
       <button
         type="button"
         onClick={() => setShowMenuJumpSheet(true)}
-        style={{ bottom: cartSummary.count > 0 ? '82px' : '20px' }}
+        style={{ bottom: hasBottomStickyBar ? '84px' : '20px' }}
         className="fixed right-4 z-30 min-h-[48px] px-4 rounded-full bg-[#1C1613] hover:bg-[#322721] text-white shadow-xl flex items-center gap-2 text-xs font-bold tracking-wide transition-transform active:scale-95"
       >
         <BookOpen className="w-4 h-4 text-[#F3B079]" />
         <span>Menu</span>
       </button>
 
-      {/* Compact Sticky Bottom Cart Bar (<= 15% mobile height) */}
-      {cartSummary.count > 0 && (
-        <div className="fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E7E2D8] px-3.5 py-2.5 shadow-lg">
-          <div className="max-w-4xl mx-auto">
-            <button
-              type="button"
-              onClick={() => setShowCartSheet(true)}
-              className="w-full min-h-[48px] px-4 rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] text-white flex items-center justify-between gap-3 transition-transform active:scale-[0.99]"
-            >
-              <div className="flex items-center gap-2">
-                <ShoppingBag className="w-4 h-4" />
-                <span className="text-sm font-semibold tabular-nums">
-                  {cartSummary.count} {cartSummary.count === 1 ? 'item' : 'items'}
-                </span>
-                <span className="text-white/65">·</span>
-                <span className="font-mono text-sm font-bold tabular-nums">
-                  {formatINR(cartSummary.total)}
-                </span>
-              </div>
-              <span className="text-sm font-bold whitespace-nowrap">
-                View Cart →
-              </span>
-            </button>
+      {/* Paused Online Takeaway Banner OR Sticky Bottom Cart Bar */}
+      {takeawayPaused ? (
+        <div className="fixed bottom-0 left-0 right-0 z-30 bg-[#FFFBEB]/95 backdrop-blur-md border-t border-amber-200 px-4 py-3 shadow-lg">
+          <div className="max-w-4xl mx-auto min-h-[44px] flex items-center justify-center gap-2 text-center">
+            <AlertTriangle className="w-4 h-4 text-[#B45309] shrink-0" />
+            <p className="text-xs sm:text-sm font-semibold text-[#92400E]">
+              Online takeaway ordering is currently paused — please order at the counter
+            </p>
           </div>
         </div>
+      ) : (
+        cartSummary.count > 0 && (
+          <div className="fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E7E2D8] px-3.5 py-2.5 shadow-lg">
+            <div className="max-w-4xl mx-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  setOrderError('');
+                  setShowCartSheet(true);
+                }}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-brand-accent text-white flex items-center justify-between gap-3 transition-transform active:scale-[0.99]"
+              >
+                <div className="flex items-center gap-2">
+                  <ShoppingBag className="w-4 h-4" />
+                  <span className="text-sm font-semibold tabular-nums">
+                    {cartSummary.count} {cartSummary.count === 1 ? 'item' : 'items'}
+                  </span>
+                  <span className="text-white/65">·</span>
+                  <span className="font-mono text-sm font-bold tabular-nums">
+                    {formatINR(cartSummary.total)}
+                  </span>
+                </div>
+                <span className="text-sm font-bold whitespace-nowrap">
+                  {takeawayMode ? 'Takeaway Cart →' : 'View Cart →'}
+                </span>
+              </button>
+            </div>
+          </div>
+        )
       )}
 
       {/* 25-Category Quick-Jump Sheet (Triggered by Floating Menu Button) */}
@@ -1686,7 +2625,7 @@ export function CustomerPortal({
             <div className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
               {jumpCategoriesLatest.length > 0 && (
                 <div className="space-y-1">
-                  <p className="px-3 text-[11px] font-bold text-[#9A4D1A]">
+                  <p className="px-3 text-xs font-bold text-[#9A4D1A]">
                     Kitchen &amp; Classics
                   </p>
                   {jumpCategoriesLatest.map((c) => (
@@ -1699,7 +2638,7 @@ export function CustomerPortal({
                       <span className="font-medium truncate flex items-center gap-1.5 min-w-0">
                         <span className="truncate">{c.name}</span>
                         {c.evaluation.isHappyHourActive && (
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[10px] font-bold text-[#9A4D1A] shrink-0">
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-bold text-[#9A4D1A] shrink-0">
                             <Zap className="w-2.5 h-2.5" />
                             {c.evaluation.happyHourDiscountPercent}% OFF
                           </span>
@@ -1715,7 +2654,7 @@ export function CustomerPortal({
 
               {jumpCategoriesArchive.length > 0 && (
                 <div className="space-y-1 pt-2 border-t border-[#EAE4D9]">
-                  <p className="px-3 text-[11px] font-bold text-[#9A4D1A]">
+                  <p className="px-3 text-xs font-bold text-[#9A4D1A]">
                     Tandoori, Rotti, Juices &amp; Shakes
                   </p>
                   {jumpCategoriesArchive.map((c) => (
@@ -1728,7 +2667,7 @@ export function CustomerPortal({
                       <span className="font-medium truncate flex items-center gap-1.5 min-w-0">
                         <span className="truncate">{c.name}</span>
                         {c.evaluation.isHappyHourActive && (
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-[10px] font-bold text-[#9A4D1A] shrink-0">
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-bold text-[#9A4D1A] shrink-0">
                             <Zap className="w-2.5 h-2.5" />
                             {c.evaluation.happyHourDiscountPercent}% OFF
                           </span>
@@ -1781,6 +2720,7 @@ export function CustomerPortal({
               <button
                 type="button"
                 onClick={() => setShowProfileModal(false)}
+                aria-label="Close guest details"
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[#F3EFE8]"
               >
                 <X className="w-5 h-5" />
@@ -1843,6 +2783,7 @@ export function CustomerPortal({
               <button
                 type="button"
                 onClick={() => setShowTablePicker(false)}
+                aria-label="Close table selector"
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[#F3EFE8]"
               >
                 <X className="w-5 h-5" />
@@ -1901,10 +2842,16 @@ export function CustomerPortal({
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#EAE4D9]">
               <div>
                 <h3 className="text-lg font-bold text-[#1C1613]">
-                  {hasOpenBill ? 'Add-On Cart' : `Your Order · ${tableId}`}
+                  {takeawayMode
+                    ? 'Takeaway Order'
+                    : hasOpenBill
+                    ? 'Add-On Cart'
+                    : `Your Order · ${tableId}`}
                 </h3>
                 <p className="text-xs text-[#6E6359]">
-                  {cafe.settings.paymentMode === 'PREPAID_UPI_DEMO' && !hasOpenBill
+                  {takeawayMode
+                    ? 'Pay at counter upon pickup'
+                    : cafe.settings.paymentMode === 'PREPAID_UPI_DEMO' && !hasOpenBill
                     ? 'Prepaid UPI checkout enabled'
                     : 'Pay at Counter after your meal'}
                 </p>
@@ -1932,6 +2879,11 @@ export function CustomerPortal({
                         <p className="text-sm font-semibold text-[#1C1613] truncate">
                           {ci.menuItem.name}
                         </p>
+                        {ci.menuItem.taxExempt && cartSummary.taxMode !== 'NONE' && (
+                          <span className="text-[11px] font-medium text-[#6E6359] whitespace-nowrap shrink-0">
+                            (0% GST)
+                          </span>
+                        )}
                       </div>
                       {ci.modifiers.length > 0 && (
                         <p className="text-xs text-[#6E6359] mt-0.5">
@@ -1939,7 +2891,7 @@ export function CustomerPortal({
                         </p>
                       )}
                       {ci.promoLabel && (
-                        <p className="text-[11px] font-semibold text-[#9A4D1A] mt-0.5">
+                        <p className="text-xs font-semibold text-[#9A4D1A] mt-0.5">
                           ⚡ {ci.promoLabel}
                         </p>
                       )}
@@ -1950,7 +2902,7 @@ export function CustomerPortal({
                       )}
                       <div className="flex items-center gap-1.5 mt-1">
                         {ci.originalUnitPrice && ci.originalUnitPrice > ci.unitPrice && (
-                          <span className="font-mono text-[11px] text-[#8C8277] line-through tabular-nums">
+                          <span className="font-mono text-xs text-[#8C8277] line-through tabular-nums">
                             {formatINR(ci.originalUnitPrice * ci.quantity)}
                           </span>
                         )}
@@ -2009,7 +2961,7 @@ export function CustomerPortal({
                             <div className="flex items-center gap-1.5 mt-1">
                               {upPricing.isDiscounted ? (
                                 <>
-                                  <span className="font-mono text-[11px] text-[#8C8277] line-through tabular-nums">
+                                  <span className="font-mono text-xs text-[#8C8277] line-through tabular-nums">
                                     {formatINR(upPricing.originalPrice)}
                                   </span>
                                   <span className="font-mono text-xs font-bold text-[#9A4D1A] tabular-nums">
@@ -2037,6 +2989,83 @@ export function CustomerPortal({
                 </div>
               )}
 
+              {/* Pickup Time Selector & Guest Pickup Details (Takeaway Mode Only) */}
+              {takeawayMode && (
+                <div className="space-y-4 pt-2 border-t border-[#EAE4D9]">
+                  <div className="space-y-2">
+                    <label className="block text-xs font-bold text-[#1C1613]">
+                      When would you like to pick up?
+                    </label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {PICKUP_TIME_OPTIONS.map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => setPickupTimeLabel(option)}
+                          className={`min-h-[44px] px-2 rounded-xl border text-xs font-semibold transition-colors ${
+                            pickupTimeLabel === option
+                              ? 'bg-[#1C1613] border-[#1C1613] text-white'
+                              : 'bg-[#FBF9F5] border-[#E2DACD] text-[#1C1613] hover:bg-[#F3EFE8]'
+                          }`}
+                        >
+                          {option}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {hasValidTakeawayProfile && !editingTakeawayProfile ? (
+                    <div className="rounded-xl bg-[#FAF8F4] border border-[#E7E2D8] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-[#1C1613] truncate">
+                        Ordering as <strong>{guestName}</strong> ·{' '}
+                        <span className="font-mono tabular-nums">{guestPhone}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingTakeawayProfile(true)}
+                        className="font-bold text-[#9A4D1A] hover:underline whitespace-nowrap shrink-0"
+                      >
+                        Change
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl bg-[#FAF8F4] border border-[#E7E2D8] p-3.5 space-y-2.5">
+                      <p className="text-xs font-bold text-[#1C1613]">
+                        Pickup Details (saved on your phone for next time)
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <input
+                          type="text"
+                          autoComplete="name"
+                          value={guestName}
+                          onChange={(e) => {
+                            setGuestName(e.target.value);
+                            setOrderError('');
+                          }}
+                          placeholder="Your Name"
+                          aria-label="Your Name"
+                          className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E2DACD] bg-white text-sm text-[#1C1613] placeholder-[#9B9084] outline-none focus:border-[#9A4D1A]"
+                        />
+                        <input
+                          type="tel"
+                          inputMode="numeric"
+                          autoComplete="tel-national"
+                          maxLength={10}
+                          value={guestPhone}
+                          onChange={(e) => {
+                            setGuestPhone(e.target.value.replace(/\D/g, '').slice(0, 10));
+                            setOrderError('');
+                          }}
+                          placeholder="10-digit Mobile Number"
+                          aria-label="10-digit Mobile Number"
+                          className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E2DACD] bg-white font-mono text-sm text-[#1C1613] placeholder-[#9B9084] outline-none focus:border-[#9A4D1A] tabular-nums"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="rounded-xl bg-[#F7F5F0] border border-[#EAE4D9] p-4 space-y-1.5 text-xs text-[#6E6359]">
                 {cartSummary.promoSavings > 0 && (
                   <div className="flex justify-between text-[#15803D] font-semibold">
@@ -2052,20 +3081,40 @@ export function CustomerPortal({
                     {formatINR(cartSummary.subtotal)}
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span>CGST (2.5%)</span>
-                  <span className="font-mono tabular-nums">
-                    {formatINR(cartSummary.cgst)}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span>SGST (2.5%)</span>
-                  <span className="font-mono tabular-nums">
-                    {formatINR(cartSummary.sgst)}
-                  </span>
-                </div>
+                {takeawayMode && cartSummary.parcelCharge > 0 && (
+                  <div className="flex justify-between">
+                    <span>Parcel Packaging Charge</span>
+                    <span className="font-mono tabular-nums text-[#1C1613]">
+                      {formatINR(cartSummary.parcelCharge)}
+                    </span>
+                  </div>
+                )}
+                {cartSummary.taxMode === 'EXCLUSIVE' && (
+                  <>
+                    <div className="flex justify-between">
+                      <span>CGST ({formatHalfGstRate(cartSummary.gstRatePercent)})</span>
+                      <span className="font-mono tabular-nums">
+                        {formatINR(cartSummary.cgst)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>SGST ({formatHalfGstRate(cartSummary.gstRatePercent)})</span>
+                      <span className="font-mono tabular-nums">
+                        {formatINR(cartSummary.sgst)}
+                      </span>
+                    </div>
+                  </>
+                )}
+                {cartSummary.taxMode === 'INCLUSIVE' && (
+                  <p className="text-[11px] text-[#6E6359] pt-0.5">
+                    {getInclusiveTaxBannerText({
+                      taxMode: cartSummary.taxMode,
+                      gstRatePercent: cartSummary.gstRatePercent,
+                    })}
+                  </p>
+                )}
                 <div className="flex justify-between text-base font-bold text-[#1C1613] pt-2 border-t border-[#E2DACD]">
-                  <span>To Pay</span>
+                  <span>{takeawayMode ? 'Pay at Counter' : 'To Pay'}</span>
                   <span className="font-mono tabular-nums">
                     {formatINR(cartSummary.total)}
                   </span>
@@ -2080,7 +3129,7 @@ export function CustomerPortal({
             </div>
 
             <div className="p-4 border-t border-[#EAE4D9] bg-white">
-              {showUpiConfirm ? (
+              {showUpiConfirm && !takeawayMode ? (
                 <div className="space-y-3">
                   <div className="rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] p-3.5 text-xs text-[#1C1613] space-y-1">
                     <p className="font-bold">Prepaid UPI Confirmation</p>
@@ -2113,13 +3162,15 @@ export function CustomerPortal({
               ) : (
                 <button
                   type="button"
-                  disabled={placingOrder || cart.length === 0}
+                  disabled={placingOrder || cart.length === 0 || takeawayPaused}
                   onClick={handlePlaceOrderClick}
                   className="w-full min-h-[50px] px-5 rounded-xl bg-[#1C1613] hover:bg-[#322721] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-between transition-transform active:scale-[0.99]"
                 >
                   <span>
                     {placingOrder
-                      ? 'Sending to Kitchen...'
+                      ? 'Placing Order...'
+                      : takeawayMode
+                      ? 'Place Takeaway Order'
                       : hasOpenBill
                       ? 'Send Add-On to Kitchen'
                       : cafe.settings.paymentMode === 'PREPAID_UPI_DEMO'

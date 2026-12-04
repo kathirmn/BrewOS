@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -81,6 +81,17 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
     itemCount: number;
     moveToCategory: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!editorDraft && !deleteTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (deleteTarget) setDeleteTarget(null);
+      else if (editorDraft) setEditorDraft(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editorDraft, deleteTarget]);
 
   const now = new Date();
   const resolvedCategories = useMemo(
@@ -350,13 +361,13 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                       {cat.name}
                     </p>
                     {evalStatus.isHappyHourActive && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FEF3C7] text-[#9A4D1A] text-[11px] font-bold">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FEF3C7] text-[#9A4D1A] text-xs font-bold">
                         <Zap className="w-3 h-3" />
                         <span>Live {evalStatus.happyHourDiscountPercent}% OFF</span>
                       </span>
                     )}
                     {!evalStatus.isAvailable && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F3EFE8] text-[#6E6359] text-[11px] font-semibold">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F3EFE8] text-[#6E6359] text-xs font-semibold">
                         <Clock className="w-3 h-3" />
                         <span>Outside Hours</span>
                       </span>
@@ -374,7 +385,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                   disabled={saving || idx === 0}
                   onClick={() => void handleMoveCategory(idx, -1)}
                   aria-label={`Move ${cat.name} up`}
-                  className="min-h-[40px] min-w-[40px] rounded-xl border border-[#E2DACD] bg-white hover:bg-[#F3EFE8] disabled:opacity-35 flex items-center justify-center text-[#1C1613]"
+                  className="min-h-[44px] min-w-[44px] rounded-xl border border-[#E2DACD] bg-white hover:bg-[#F3EFE8] disabled:opacity-35 flex items-center justify-center text-[#1C1613]"
                 >
                   <ArrowUp className="w-4 h-4" />
                 </button>
@@ -383,7 +394,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                   disabled={saving || idx === resolvedCategories.length - 1}
                   onClick={() => void handleMoveCategory(idx, 1)}
                   aria-label={`Move ${cat.name} down`}
-                  className="min-h-[40px] min-w-[40px] rounded-xl border border-[#E2DACD] bg-white hover:bg-[#F3EFE8] disabled:opacity-35 flex items-center justify-center text-[#1C1613]"
+                  className="min-h-[44px] min-w-[44px] rounded-xl border border-[#E2DACD] bg-white hover:bg-[#F3EFE8] disabled:opacity-35 flex items-center justify-center text-[#1C1613]"
                 >
                   <ArrowDown className="w-4 h-4" />
                 </button>
@@ -391,7 +402,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                   type="button"
                   onClick={() => openEditDrawer(cat)}
                   aria-label={`Edit ${cat.name}`}
-                  className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] inline-flex items-center gap-1.5"
                 >
                   <Edit3 className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Edit</span>
@@ -400,7 +411,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                   type="button"
                   onClick={() => openDeleteDialog(cat)}
                   aria-label={`Delete ${cat.name}`}
-                  className="min-h-[40px] min-w-[40px] rounded-xl border border-rose-200 bg-white hover:bg-rose-50 flex items-center justify-center text-[#B91C1C]"
+                  className="min-h-[44px] min-w-[44px] rounded-xl border border-rose-200 bg-white hover:bg-rose-50 flex items-center justify-center text-[#B91C1C]"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -469,7 +480,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                   />
                   {editorDraft.originalName &&
                     editorDraft.name.trim() !== editorDraft.originalName && (
-                      <p className="text-[11px] text-[#9A4D1A] mt-1">
+                      <p className="text-xs text-[#9A4D1A] mt-1">
                         Renaming automatically updates all dishes currently in &ldquo;
                         {editorDraft.originalName}&rdquo;.
                       </p>
@@ -487,7 +498,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                       setEditorDraft({ ...editorDraft, bannerUrl: e.target.value })
                     }
                     placeholder="Optional photo banner URL"
-                    className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-xs outline-none focus:border-[#9A4D1A]"
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-xs outline-none focus:border-[#9A4D1A]"
                   />
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     {BANNER_PRESETS.map((preset) => (
@@ -497,7 +508,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                         onClick={() =>
                           setEditorDraft({ ...editorDraft, bannerUrl: preset.url })
                         }
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                        className={`min-h-[44px] px-3 py-1 rounded-lg text-xs font-medium border transition-colors ${
                           editorDraft.bannerUrl === preset.url
                             ? 'bg-[#1C1613] text-white border-[#1C1613]'
                             : 'bg-[#FAF8F4] text-[#6E6359] border-[#E2DACD] hover:text-[#1C1613]'
@@ -559,7 +570,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                               scheduleStart: e.target.value,
                             })
                           }
-                          className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
+                          className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
                         />
                       </div>
                       <div>
@@ -575,7 +586,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                               scheduleEnd: e.target.value,
                             })
                           }
-                          className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
+                          className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
                         />
                       </div>
                     </div>
@@ -590,7 +601,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                               key={lbl}
                               type="button"
                               onClick={() => toggleDraftDay('scheduleDays', dIdx)}
-                              className={`min-h-[36px] rounded-lg text-[11px] font-semibold border transition-colors ${
+                              className={`min-h-[44px] rounded-lg text-xs font-semibold border transition-colors ${
                                 on
                                   ? 'bg-[#1C1613] text-white border-[#1C1613]'
                                   : 'bg-[#FAF8F4] text-[#6E6359] border-[#E2DACD]'
@@ -656,7 +667,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                             })
                           }
                           placeholder="Happy Hour"
-                          className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-xs"
+                          className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-xs"
                         />
                       </div>
                       <div>
@@ -677,7 +688,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                               ),
                             })
                           }
-                          className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-sm tabular-nums"
+                          className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-sm tabular-nums"
                         />
                       </div>
                     </div>
@@ -696,7 +707,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                               happyHourStart: e.target.value,
                             })
                           }
-                          className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
+                          className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
                         />
                       </div>
                       <div>
@@ -712,7 +723,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                               happyHourEnd: e.target.value,
                             })
                           }
-                          className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
+                          className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs"
                         />
                       </div>
                     </div>
@@ -727,7 +738,7 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
                               key={lbl}
                               type="button"
                               onClick={() => toggleDraftDay('happyHourDays', dIdx)}
-                              className={`min-h-[36px] rounded-lg text-[11px] font-semibold border transition-colors ${
+                              className={`min-h-[44px] rounded-lg text-xs font-semibold border transition-colors ${
                                 on
                                   ? 'bg-[#9A4D1A] text-white border-[#9A4D1A]'
                                   : 'bg-[#FAF8F4] text-[#6E6359] border-[#E2DACD]'
@@ -809,7 +820,8 @@ export function CategoryManagerPanel({ cafe }: { cafe: CafeDoc }) {
               <button
                 type="button"
                 onClick={() => setDeleteTarget(null)}
-                className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#F3EFE8] flex items-center justify-center"
+                aria-label="Close delete confirmation"
+                className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-[#F3EFE8] flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>

@@ -1,6 +1,8 @@
 import { CartItem } from '../types/brewos';
 
-const CUSTOMER_PROFILE_KEY = 'brewos_customer_profile_v1';
+const GUEST_PROFILE_KEY = 'brewos_guest_profile';
+const LEGACY_CUSTOMER_PROFILE_KEY = 'brewos_customer_profile_v1';
+const ACTIVE_TAKEAWAY_BILL_KEY = 'brewos_active_takeaway_bill';
 
 export interface CachedCustomerProfile {
   name: string;
@@ -21,7 +23,9 @@ export function getTodayDateStamp(): string {
 export function getCachedCustomerProfile(): CachedCustomerProfile | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(CUSTOMER_PROFILE_KEY);
+    const raw =
+      window.localStorage.getItem(GUEST_PROFILE_KEY) ||
+      window.localStorage.getItem(LEGACY_CUSTOMER_PROFILE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedCustomerProfile>;
     if (
@@ -56,7 +60,9 @@ export function saveCachedCustomerProfile(
       verifiedPinDate: profile.verifiedPinDate,
       updatedAt: Date.now(),
     };
-    window.localStorage.setItem(CUSTOMER_PROFILE_KEY, JSON.stringify(payload));
+    const serialized = JSON.stringify(payload);
+    window.localStorage.setItem(GUEST_PROFILE_KEY, serialized);
+    window.localStorage.setItem(LEGACY_CUSTOMER_PROFILE_KEY, serialized);
   } catch {
     // Ignore storage quota or private-mode errors gracefully
   }
@@ -65,7 +71,30 @@ export function saveCachedCustomerProfile(
 export function clearCachedCustomerProfile(): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.removeItem(CUSTOMER_PROFILE_KEY);
+    window.localStorage.removeItem(GUEST_PROFILE_KEY);
+    window.localStorage.removeItem(LEGACY_CUSTOMER_PROFILE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getActiveTakeawayBillId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(ACTIVE_TAKEAWAY_BILL_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setActiveTakeawayBillId(billId: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (billId) {
+      window.localStorage.setItem(ACTIVE_TAKEAWAY_BILL_KEY, billId);
+    } else {
+      window.localStorage.removeItem(ACTIVE_TAKEAWAY_BILL_KEY);
+    }
   } catch {
     // Ignore storage errors
   }

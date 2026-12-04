@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Minus, Plus, X } from 'lucide-react';
 import {
   CartItem,
@@ -27,6 +27,14 @@ export function ItemCustomizerSheet({
   onClose,
   onConfirm,
 }: ItemCustomizerSheetProps) {
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
   const [selectedByGroup, setSelectedByGroup] = useState<Record<string, string[]>>(() => {
     const initial: Record<string, string[]> = {};
     for (const group of item.modifierGroups) {

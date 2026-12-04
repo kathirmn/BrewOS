@@ -2,14 +2,18 @@ import {
   Bill,
   CustomerProfileDoc,
   DailySummaryDoc,
+  ExpenseDoc,
   KOT,
 } from '../types/brewos';
 import {
+  formatPrimaryInvoiceNumber,
   getLocalDateKey,
   getNormalizedBillSplits,
+  isOnlineTakeawayOrder,
   isTakeawayOrder,
   roundMoney,
 } from './billing';
+import { getBillTaxableValue } from './taxMath';
 
 export type AnalyticsRangePreset = 'TODAY' | '7D' | '30D' | 'THIS_MONTH';
 
@@ -93,6 +97,7 @@ export function createEmptyDailySummary(dateKey: string): DailySummaryDoc {
     paidBillsCount: 0,
     dineInCount: 0,
     takeawayCount: 0,
+    onlineTakeawayCount: 0,
     grossRevenue: 0,
     taxableSubtotal: 0,
     cgstTotal: 0,
@@ -104,6 +109,9 @@ export function createEmptyDailySummary(dateKey: string): DailySummaryDoc {
     cardTotal: 0,
     voidCount: 0,
     voidValue: 0,
+    cashExpensesTotal: 0,
+    otherExpensesTotal: 0,
+    expensesCount: 0,
     newCustomerVisits: 0,
     repeatCustomerVisits: 0,
     hourlyOrders: {},
@@ -159,16 +167,24 @@ export function applyBillToDailySummary(
   bill: Bill,
   customerKind: 'NEW' | 'REPEAT' | 'WALKIN'
 ): void {
+  if (bill.status !== 'PAID') return;
   const ts = bill.paid_at || bill.created_at || Date.now();
   const takeaway = isTakeawayOrder(bill);
+  const onlineTakeaway = isOnlineTakeawayOrder(bill);
   const splits = getNormalizedBillSplits(bill);
   const parcel = roundMoney(bill.parcel_charge || 0);
   const discount = roundMoney(bill.discount_amount || 0);
-  const taxable = roundMoney(Math.max(0, (bill.subtotal || 0) + parcel - discount));
+  const taxable = getBillTaxableValue(bill);
 
   summary.paidBillsCount += 1;
-  if (takeaway) summary.takeawayCount += 1;
-  else summary.dineInCount += 1;
+  if (takeaway) {
+    summary.takeawayCount += 1;
+    if (onlineTakeaway) {
+      summary.onlineTakeawayCount = (summary.onlineTakeawayCount || 0) + 1;
+    }
+  } else {
+    summary.dineInCount += 1;
+  }
 
   summary.grossRevenue = roundMoney(summary.grossRevenue + (bill.total || 0));
   summary.taxableSubtotal = roundMoney(summary.taxableSubtotal + taxable);
@@ -261,6 +277,27 @@ export function applyVoidToDailySummary(
   summary.updated_at = Date.now();
 }
 
+export function applyExpenseToDailySummary(
+  summary: DailySummaryDoc,
+  expense: Pick<ExpenseDoc, 'amount' | 'payment_mode'>,
+  sign: 1 | -1 = 1
+): void {
+  const delta = roundMoney((Math.max(0, expense.amount) || 0) * sign);
+  if (expense.payment_mode === 'Cash') {
+    summary.cashExpensesTotal = Math.max(
+      0,
+      roundMoney((summary.cashExpensesTotal || 0) + delta)
+    );
+  } else {
+    summary.otherExpensesTotal = Math.max(
+      0,
+      roundMoney((summary.otherExpensesTotal || 0) + delta)
+    );
+  }
+  summary.expensesCount = Math.max(0, (summary.expensesCount || 0) + sign);
+  summary.updated_at = Date.now();
+}
+
 // ============================================================================
 // Client-Side Aggregation Over Range of DailySummaryDocs
 // ============================================================================
@@ -305,6 +342,7 @@ export interface AggregatedAnalytics {
   paidBillsCount: number;
   dineInCount: number;
   takeawayCount: number;
+  onlineTakeawayCount: number;
   avgOrderValue: number;
   cashTotal: number;
   upiTotal: number;
@@ -314,6 +352,11 @@ export interface AggregatedAnalytics {
   cardPct: number;
   voidCount: number;
   voidValue: number;
+  cashExpensesTotal: number;
+  otherExpensesTotal: number;
+  totalExpenses: number;
+  expensesCount: number;
+  netCashFlow: number;
   newCustomerVisits: number;
   repeatCustomerVisits: number;
   repeatRatePct: number;
@@ -354,11 +397,15 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
   let paidBillsCount = 0;
   let dineInCount = 0;
   let takeawayCount = 0;
+  let onlineTakeawayCount = 0;
   let cashTotal = 0;
   let upiTotal = 0;
   let cardTotal = 0;
   let voidCount = 0;
   let voidValue = 0;
+  let cashExpensesTotal = 0;
+  let otherExpensesTotal = 0;
+  let expensesCount = 0;
   let newCustomerVisits = 0;
   let repeatCustomerVisits = 0;
 
@@ -390,11 +437,15 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
     paidBillsCount += Number(s.paidBillsCount) || 0;
     dineInCount += Number(s.dineInCount) || 0;
     takeawayCount += Number(s.takeawayCount) || 0;
+    onlineTakeawayCount += Number(s.onlineTakeawayCount) || 0;
     cashTotal += Number(s.cashTotal) || 0;
     upiTotal += Number(s.upiTotal) || 0;
     cardTotal += Number(s.cardTotal) || 0;
     voidCount += Number(s.voidCount) || 0;
     voidValue += Number(s.voidValue) || 0;
+    cashExpensesTotal += Number(s.cashExpensesTotal) || 0;
+    otherExpensesTotal += Number(s.otherExpensesTotal) || 0;
+    expensesCount += Number(s.expensesCount) || 0;
     newCustomerVisits += Number(s.newCustomerVisits) || 0;
     repeatCustomerVisits += Number(s.repeatCustomerVisits) || 0;
 
@@ -600,6 +651,7 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
     paidBillsCount,
     dineInCount,
     takeawayCount,
+    onlineTakeawayCount,
     avgOrderValue,
     cashTotal,
     upiTotal,
@@ -609,6 +661,11 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
     cardPct,
     voidCount,
     voidValue,
+    cashExpensesTotal: roundMoney(cashExpensesTotal),
+    otherExpensesTotal: roundMoney(otherExpensesTotal),
+    totalExpenses: roundMoney(cashExpensesTotal + otherExpensesTotal),
+    expensesCount,
+    netCashFlow: roundMoney(grossRevenue - (cashExpensesTotal + otherExpensesTotal)),
     newCustomerVisits,
     repeatCustomerVisits,
     repeatRatePct,
@@ -687,11 +744,11 @@ export function slugifyCafeName(cafeName: string): string {
 export function buildGstCsvContent(bills: Bill[]): string {
   const headers = [
     'Date',
-    'Bill #',
+    'Bill / Invoice #',
     'Order Type',
-    'Taxable Subtotal',
-    'CGST 2.5%',
-    'SGST 2.5%',
+    'Taxable Value',
+    'CGST',
+    'SGST',
     'Parcel Charge',
     'Discount',
     'Grand Total',
@@ -700,9 +757,9 @@ export function buildGstCsvContent(bills: Bill[]): string {
     'Card',
   ];
 
-  const sorted = [...bills].sort(
-    (a, b) => (a.paid_at || a.created_at) - (b.paid_at || b.created_at)
-  );
+  const sorted = [...bills]
+    .filter((b) => b.status === 'PAID')
+    .sort((a, b) => (a.paid_at || a.created_at) - (b.paid_at || b.created_at));
 
   let sumTaxable = 0;
   let sumCgst = 0;
@@ -727,7 +784,7 @@ export function buildGstCsvContent(bills: Bill[]): string {
 
     const parcel = roundMoney(bill.parcel_charge || 0);
     const discount = roundMoney(bill.discount_amount || 0);
-    const taxable = roundMoney(Math.max(0, (bill.subtotal || 0) + parcel - discount));
+    const taxable = getBillTaxableValue(bill);
     const cgst = roundMoney(bill.cgst_amount || 0);
     const sgst = roundMoney(bill.sgst_amount || 0);
     const total = roundMoney(bill.total || 0);
@@ -746,7 +803,7 @@ export function buildGstCsvContent(bills: Bill[]): string {
     rows.push(
       [
         dateStr,
-        bill.bill_id,
+        formatPrimaryInvoiceNumber(bill),
         orderTypeLabel,
         taxable.toFixed(2),
         cgst.toFixed(2),

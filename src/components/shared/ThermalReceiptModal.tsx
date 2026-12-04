@@ -1,11 +1,13 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Bluetooth, MessageCircle, Printer, X } from 'lucide-react';
 import { Bill, CafeSettings } from '../../types/brewos';
 import {
   buildRawBTIntentUrl,
   buildThermalReceiptText,
   buildWhatsAppBillUrl,
+  formatBillNumber,
   formatINR,
+  isTakeawayOrder,
 } from '../../utils/billing';
 
 interface ThermalReceiptModalProps {
@@ -22,6 +24,18 @@ export function ThermalReceiptModal({
   const receiptText = buildThermalReceiptText(bill, settings);
   const rawBtUrl = buildRawBTIntentUrl(bill, settings);
   const whatsAppUrl = buildWhatsAppBillUrl(bill, settings);
+  const takeaway = isTakeawayOrder(bill);
+  const locationLabel = takeaway
+    ? `PARCEL ${bill.token_number || ''}`.trim()
+    : bill.table_id;
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
 
   const handleBrowserPrint = () => {
     window.print();
@@ -52,8 +66,8 @@ export function ThermalReceiptModal({
             <h3 className="text-base font-bold text-[#1C1613]">
               Receipt Preview ({settings.receiptWidth})
             </h3>
-            <p className="text-xs text-[#6E6359] font-mono tabular-nums">
-              {bill.bill_id} · {bill.table_id} · {formatINR(bill.total)}
+            <p className="text-xs text-[#6E6359] font-mono tabular-nums whitespace-nowrap">
+              {formatBillNumber(bill)} · {locationLabel} · {formatINR(bill.total)}
             </p>
           </div>
           <button
@@ -68,7 +82,7 @@ export function ThermalReceiptModal({
 
         <div className="flex-1 overflow-y-auto p-5 bg-[#F7F5F0]">
           <div className="bg-white border border-[#E2DACD] rounded-xl p-4 shadow-sm overflow-x-auto">
-            <pre className="font-mono text-[11px] leading-[1.45] text-[#1C1613] whitespace-pre m-0">
+            <pre className="font-mono text-xs leading-[1.45] text-[#1C1613] whitespace-pre m-0">
               {receiptText}
             </pre>
           </div>

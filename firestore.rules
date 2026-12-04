@@ -1,0 +1,108 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Staff = authenticated via Firebase Email/Password (non-anonymous)
+    function isStaff() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isGuestOwner(data) {
+      return isSignedIn()
+        && data != null
+        && data.guest_uid is string
+        && data.guest_uid == request.auth.uid;
+    }
+
+    // =========================================================================
+    // 1. Cafe Configuration Split (Public Storefront vs. Private Staff Auth)
+    // =========================================================================
+    // Public storefront catalog & menu: 1-read load for all guests; staff-only writes
+    match /cafes/default_cafe {
+      allow read: if true;
+      allow write: if isStaff();
+    }
+
+    // Private staff credentials (PIN hashes, authVersion, ownerWhatsApp): strictly staff-only
+    match /cafes/default_cafe_private {
+      allow read, write: if isStaff();
+    }
+
+    // Atomic sequence counters (#1001+ bills, #101+ takeaway tokens, FY invoices):
+    // Signed-in guests run transactions to allocate bill & takeaway tokens cleanly
+    match /cafes/default_cafe_counters {
+      allow read, write: if isSignedIn();
+    }
+
+    // Deny any other arbitrary docs under /cafes by default unless staff
+    match /cafes/{otherDoc} {
+      allow read, write: if isStaff();
+    }
+
+    // =========================================================================
+    // 2. Guest-Owned Operational Collections (Bills, KOTs, Service Requests)
+    // =========================================================================
+    match /bills/{billId} {
+      allow read: if isStaff() || isGuestOwner(resource.data);
+      allow create: if isStaff()
+        || (
+          isGuestOwner(request.resource.data)
+          && request.resource.data.status in ['OPEN', 'PENDING_APPROVAL']
+        );
+      allow update: if isStaff()
+        || (
+          isGuestOwner(resource.data)
+          && isGuestOwner(request.resource.data)
+          && resource.data.status in ['OPEN', 'PENDING_APPROVAL']
+          && request.resource.data.status in ['OPEN', 'PENDING_APPROVAL']
+        );
+      allow delete: if isStaff();
+    }
+
+    match /kots/{kotId} {
+      allow read: if isStaff() || isGuestOwner(resource.data);
+      allow create: if isStaff() || isGuestOwner(request.resource.data);
+      allow update, delete: if isStaff();
+    }
+
+    match /serviceRequests/{reqId} {
+      allow read: if isStaff() || isGuestOwner(resource.data);
+      allow create: if isStaff() || isGuestOwner(request.resource.data);
+      allow update: if isStaff()
+        || (isGuestOwner(resource.data) && isGuestOwner(request.resource.data));
+      allow delete: if isStaff();
+    }
+
+    // =========================================================================
+    // 3. Staff-Only Back-Office Collections (Expenses, Summaries, CRM, Audits)
+    // =========================================================================
+    match /expenses/{expenseId} {
+      allow read, write: if isStaff();
+    }
+
+    match /dailySummaries/{dateKey} {
+      allow read, write: if isStaff();
+    }
+
+    match /customers/{phoneId} {
+      allow read, write: if isStaff();
+    }
+
+    match /auditLogs/{logId} {
+      allow read, write: if isStaff();
+    }
+
+    // Default deny for everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

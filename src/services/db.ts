@@ -1,6 +1,6 @@
-import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
 import {
   collection,
+  deleteField,
   doc,
   DocumentData,
   Firestore,
@@ -30,12 +30,16 @@ import {
   BillItem,
   BillSource,
   CafeDoc,
+  CafePrivateDoc,
   CafeSettings,
   CartItem,
   CustomerProfileDoc,
   DailySummaryDoc,
   DbTelemetry,
   DiscountType,
+  ExpenseCategory,
+  ExpenseDoc,
+  ExpensePaymentMode,
   KOT,
   KOTItem,
   KOTStatus,
@@ -56,13 +60,16 @@ import {
 import {
   calculateParcelCharge,
   computeBillTotals,
+  formatBillNumber,
   getLocalDateKey,
   getNormalizedBillSplits,
+  isOnlineTakeawayOrder,
   isTakeawayOrder,
   roundMoney,
 } from '../utils/billing';
 import {
   applyBillToDailySummary,
+  applyExpenseToDailySummary,
   applyKotFinishToDailySummary,
   applyVoidToDailySummary,
   clampKotPrepMs,
@@ -75,28 +82,26 @@ import {
   sanitizeSummaryMapKey,
   SLA_BREACH_THRESHOLD_MS,
 } from '../utils/analytics';
+import {
+  formatInvoiceNumber,
+  getBillTaxableValue,
+  getIndianFinancialYearKey,
+  resolveBillTaxConfig,
+  resolveTaxConfig,
+} from '../utils/taxMath';
+import {
+  ensureGuestAnonymousAuth,
+  FIREBASE_CONFIG,
+  getCurrentAuthUid,
+  getFirebaseAppSingleton,
+  IS_FIREBASE_LIVE,
+} from './auth';
 
-/**
- * Dual-Mode Firebase Configuration
- * --------------------------------
- * Leave empty strings to run immediately in Local Preview Mode (localStorage + BroadcastChannel).
- * For Cloudflare Pages production deployment, either fill these values or set
- * VITE_FIREBASE_* environment variables in Cloudflare Pages → Settings → Environment Variables.
- */
-export const FIREBASE_CONFIG = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
-};
-
-export const IS_FIREBASE_LIVE = Boolean(
-  FIREBASE_CONFIG.apiKey && FIREBASE_CONFIG.apiKey.trim().length > 0
-);
+export { FIREBASE_CONFIG, IS_FIREBASE_LIVE };
 
 const CAFE_DOC_ID = 'default_cafe';
+const CAFE_PRIVATE_DOC_ID = 'default_cafe_private';
+const COUNTERS_DOC_ID = 'default_cafe_counters';
 const LOCAL_STORE_KEY = 'brewos_local_db_v2';
 const BROADCAST_CHANNEL_NAME = 'brewos_sync_channel_v2';
 
@@ -155,8 +160,7 @@ let firestoreInstance: Firestore | null = null;
 
 function getFirestoreDb(): Firestore {
   if (firestoreInstance) return firestoreInstance;
-  const app: FirebaseApp =
-    getApps().length > 0 ? getApps()[0] : initializeApp(FIREBASE_CONFIG);
+  const app = getFirebaseAppSingleton();
   firestoreInstance = initializeFirestore(app, {
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager(),
@@ -203,6 +207,14 @@ function readLocalStore(): LocalStoreSnapshot {
     }
     if (!Array.isArray(parsed.bills)) parsed.bills = [];
     if (!Array.isArray(parsed.auditLogs)) parsed.auditLogs = [];
+    if (!Array.isArray(parsed.expenses)) parsed.expenses = [];
+    if (!parsed.cafePrivate || typeof parsed.cafePrivate !== 'object') {
+      parsed.cafePrivate = {
+        staffAuth: parsed.cafe.settings?.staffAuth || { authVersion: 1 },
+        ownerWhatsappNumber: parsed.cafe.settings?.ownerWhatsappNumber || '',
+        updated_at: Date.now(),
+      };
+    }
     if (!parsed.dailySummaries || typeof parsed.dailySummaries !== 'object') {
       parsed.dailySummaries = {};
     }
@@ -311,10 +323,11 @@ function buildFirestoreBillSummaryMergePayload(
 ): Record<string, unknown> {
   const ts = bill.paid_at || bill.created_at || Date.now();
   const takeaway = isTakeawayOrder(bill);
+  const onlineTakeaway = isOnlineTakeawayOrder(bill);
   const splits = getNormalizedBillSplits(bill);
   const parcel = roundMoney(bill.parcel_charge || 0);
   const discount = roundMoney(bill.discount_amount || 0);
-  const taxable = roundMoney(Math.max(0, (bill.subtotal || 0) + parcel - discount));
+  const taxable = getBillTaxableValue(bill);
   const hourKey = getHourBucketKey(bill.created_at || ts);
 
   const categoryRevenue: Record<string, unknown> = {};
@@ -376,6 +389,7 @@ function buildFirestoreBillSummaryMergePayload(
     paidBillsCount: increment(1),
     dineInCount: increment(takeaway ? 0 : 1),
     takeawayCount: increment(takeaway ? 1 : 0),
+    onlineTakeawayCount: increment(onlineTakeaway ? 1 : 0),
     grossRevenue: increment(roundMoney(bill.total || 0)),
     taxableSubtotal: increment(taxable),
     cgstTotal: increment(roundMoney(bill.cgst_amount || 0)),
@@ -411,9 +425,12 @@ function buildFirestoreBillSummaryMergePayload(
 }
 
 // ============================================================================
-// RULE 1: Single-Document Cafe Catalog, Settings & Tables (1 Read)
+// RULE 1: Single-Document Public Storefront vs. Isolated Private Staff Config
 // ============================================================================
-export function subscribeCafeDoc(onData: (cafe: CafeDoc) => void): Unsubscribe {
+export function subscribeCafeDoc(
+  onData: (cafe: CafeDoc) => void,
+  onMeta?: (meta: { fromCache: boolean; hasPendingWrites: boolean }) => void
+): Unsubscribe {
   if (!IS_FIREBASE_LIVE) {
     let lastUpdatedAt = -1;
     const notify = () => {
@@ -422,6 +439,7 @@ export function subscribeCafeDoc(onData: (cafe: CafeDoc) => void): Unsubscribe {
         lastUpdatedAt = store.cafe.updated_at;
         trackReads(1);
         onData(store.cafe);
+        onMeta?.({ fromCache: false, hasPendingWrites: false });
       }
     };
     notify();
@@ -432,25 +450,49 @@ export function subscribeCafeDoc(onData: (cafe: CafeDoc) => void): Unsubscribe {
   const ref = doc(db, 'cafes', CAFE_DOC_ID);
   trackListenerDelta(1);
   let seededOnce = false;
+  let lastDataHash = '';
 
-  const unsub = onSnapshot(ref, async (snap) => {
-    trackReads(1);
-    if (!snap.exists()) {
-      const seed = sanitizeForFirestore(createInitialCafeDoc());
-      if (!seededOnce) {
-        seededOnce = true;
-        try {
-          await setDoc(ref, seed);
-          trackWrites(1);
-        } catch (err) {
-          console.error('Failed to auto-seed cafes/default_cafe:', err);
+  const unsub = onSnapshot(
+    ref,
+    { includeMetadataChanges: true },
+    async (snap) => {
+      onMeta?.({
+        fromCache: snap.metadata.fromCache,
+        hasPendingWrites: snap.metadata.hasPendingWrites,
+      });
+
+      if (!snap.exists()) {
+        const seed = sanitizeForFirestore(createInitialCafeDoc());
+        if (!seededOnce) {
+          seededOnce = true;
+          try {
+            // Only staff can write cafes/default_cafe; ignore guest permission denials gracefully
+            await setDoc(ref, seed);
+            trackWrites(1);
+          } catch {
+            // Expected when an unauthenticated guest loads before initial staff seed
+          }
         }
+        if (lastDataHash !== '__seed__') {
+          lastDataHash = '__seed__';
+          trackReads(1);
+          onData(seed);
+        }
+        return;
       }
-      onData(seed);
-      return;
+
+      const data = snap.data() as CafeDoc;
+      const sig = `${data.updated_at ?? ''}_${data.menuItems?.length ?? 0}_${data.tables?.length ?? 0}`;
+      if (sig !== lastDataHash) {
+        lastDataHash = sig;
+        trackReads(1);
+        onData(data);
+      }
+    },
+    (err) => {
+      console.warn('[BrewOS] subscribeCafeDoc error:', err);
     }
-    onData(snap.data() as CafeDoc);
-  });
+  );
 
   return () => {
     unsub();
@@ -458,12 +500,63 @@ export function subscribeCafeDoc(onData: (cafe: CafeDoc) => void): Unsubscribe {
   };
 }
 
-export async function updateCafeDoc(partial: Partial<CafeDoc>): Promise<void> {
+/**
+ * Staff-Only Private Configuration (`cafes/default_cafe_private`):
+ * Stores hashed staff PINs (`staffAuth`) and `ownerWhatsappNumber` strictly off the public cafe doc.
+ * NEVER subscribed inside Customer Portal.
+ */
+export function subscribeCafePrivateDoc(
+  onData: (priv: CafePrivateDoc | null) => void
+): Unsubscribe {
+  if (!IS_FIREBASE_LIVE) {
+    let lastHash = '';
+    const notify = () => {
+      const store = readLocalStore();
+      const priv = store.cafePrivate ?? {
+        staffAuth: store.cafe.settings?.staffAuth || { authVersion: 1 },
+        ownerWhatsappNumber: store.cafe.settings?.ownerWhatsappNumber || '',
+      };
+      const hash = JSON.stringify(priv);
+      if (hash !== lastHash) {
+        lastHash = hash;
+        trackReads(1);
+        onData(priv);
+      }
+    };
+    notify();
+    return subscribeLocalChannel(notify);
+  }
+
+  const db = getFirestoreDb();
+  const ref = doc(db, 'cafes', CAFE_PRIVATE_DOC_ID);
+  trackListenerDelta(1);
+
+  const unsub = onSnapshot(
+    ref,
+    (snap) => {
+      trackReads(1);
+      onData(snap.exists() ? (snap.data() as CafePrivateDoc) : null);
+    },
+    (err) => {
+      console.warn('[BrewOS] subscribeCafePrivateDoc error:', err);
+      onData(null);
+    }
+  );
+
+  return () => {
+    unsub();
+    trackListenerDelta(-1);
+  };
+}
+
+export async function updateCafePrivateDoc(
+  partial: Partial<CafePrivateDoc>
+): Promise<void> {
   const updated_at = Date.now();
   if (!IS_FIREBASE_LIVE) {
     const store = readLocalStore();
-    store.cafe = {
-      ...store.cafe,
+    store.cafePrivate = {
+      ...(store.cafePrivate || {}),
       ...partial,
       updated_at,
     };
@@ -473,8 +566,147 @@ export async function updateCafeDoc(partial: Partial<CafeDoc>): Promise<void> {
   }
 
   const db = getFirestoreDb();
+  const ref = doc(db, 'cafes', CAFE_PRIVATE_DOC_ID);
+  await setDoc(ref, sanitizeForFirestore({ ...partial, updated_at }), {
+    merge: true,
+  });
+  trackWrites(1);
+}
+
+/**
+ * Automatic One-Time Migration:
+ * When an authenticated Staff/Owner opens Admin after Stage 2, migrates any legacy
+ * `staffAuth` / `ownerWhatsappNumber` / `ownerPin` / `cashierPin` off public `cafes/default_cafe`
+ * into staff-only `cafes/default_cafe_private` and strips them from `cafes/default_cafe`.
+ */
+export async function migrateLegacyPrivateConfigIfNeeded(
+  publicCafe: CafeDoc,
+  existingPrivate: CafePrivateDoc | null
+): Promise<boolean> {
+  const s = publicCafe.settings;
+  if (!s) return false;
+
+  const hasLegacyStaffAuth = Boolean(
+    s.staffAuth &&
+      (s.staffAuth.ownerPinHash ||
+        s.staffAuth.cashierPinHash ||
+        s.staffAuth.orderPinHash ||
+        (s.staffAuth.authVersion && s.staffAuth.authVersion > 1))
+  );
+  const hasLegacyWhatsapp = Boolean(s.ownerWhatsappNumber?.trim());
+  const hasLegacyPlaintext = Boolean(s.ownerPin?.trim() || s.cashierPin?.trim());
+
+  if (!hasLegacyStaffAuth && !hasLegacyWhatsapp && !hasLegacyPlaintext && existingPrivate) {
+    return false;
+  }
+
+  const nextStaffAuth = {
+    authVersion: Math.max(
+      1,
+      existingPrivate?.staffAuth?.authVersion || 1,
+      s.staffAuth?.authVersion || 1
+    ),
+    ...(s.staffAuth?.ownerPinHash ? { ownerPinHash: s.staffAuth.ownerPinHash } : {}),
+    ...(s.staffAuth?.cashierPinHash ? { cashierPinHash: s.staffAuth.cashierPinHash } : {}),
+    ...(s.staffAuth?.orderPinHash ? { orderPinHash: s.staffAuth.orderPinHash } : {}),
+    ...(existingPrivate?.staffAuth?.ownerPinHash
+      ? { ownerPinHash: existingPrivate.staffAuth.ownerPinHash }
+      : {}),
+    ...(existingPrivate?.staffAuth?.cashierPinHash
+      ? { cashierPinHash: existingPrivate.staffAuth.cashierPinHash }
+      : {}),
+    ...(existingPrivate?.staffAuth?.orderPinHash
+      ? { orderPinHash: existingPrivate.staffAuth.orderPinHash }
+      : {}),
+    updatedAt: existingPrivate?.staffAuth?.updatedAt || s.staffAuth?.updatedAt || Date.now(),
+  };
+
+  const nextOwnerWhatsapp =
+    existingPrivate?.ownerWhatsappNumber?.trim() ||
+    s.ownerWhatsappNumber?.trim() ||
+    '';
+
+  const now = Date.now();
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    store.cafePrivate = {
+      staffAuth: nextStaffAuth,
+      ownerWhatsappNumber: nextOwnerWhatsapp,
+      updated_at: now,
+    };
+    const cleanedSettings = { ...store.cafe.settings };
+    delete cleanedSettings.staffAuth;
+    cleanedSettings.ownerWhatsappNumber = '';
+    cleanedSettings.ownerPin = '';
+    cleanedSettings.cashierPin = '';
+    store.cafe = {
+      ...store.cafe,
+      settings: cleanedSettings,
+      updated_at: now,
+    };
+    writeLocalStore(store);
+    trackWrites(2);
+    return true;
+  }
+
+  const db = getFirestoreDb();
+  const batch = writeBatch(db);
+  batch.set(
+    doc(db, 'cafes', CAFE_PRIVATE_DOC_ID),
+    sanitizeForFirestore({
+      staffAuth: nextStaffAuth,
+      ownerWhatsappNumber: nextOwnerWhatsapp,
+      updated_at: now,
+    }),
+    { merge: true }
+  );
+
+  // Strip sensitive fields from public cafes/default_cafe
+  batch.update(doc(db, 'cafes', CAFE_DOC_ID), {
+    'settings.staffAuth': deleteField(),
+    'settings.ownerWhatsappNumber': deleteField(),
+    'settings.ownerPin': '',
+    'settings.cashierPin': '',
+    updated_at: now,
+  });
+
+  await batch.commit();
+  trackWrites(2);
+  return true;
+}
+
+export async function updateCafeDoc(partial: Partial<CafeDoc>): Promise<void> {
+  const updated_at = Date.now();
+
+  // Never allow sensitive private fields to leak back onto public cafes/default_cafe
+  let safePartial: Partial<CafeDoc> = partial;
+  if (partial.settings) {
+    const cleanedSettings: CafeSettings = {
+      ...partial.settings,
+      ownerPin: '',
+      cashierPin: '',
+    };
+    delete cleanedSettings.staffAuth;
+    delete cleanedSettings.ownerWhatsappNumber;
+    safePartial = { ...partial, settings: cleanedSettings };
+  }
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    store.cafe = {
+      ...store.cafe,
+      ...safePartial,
+      updated_at,
+    };
+    writeLocalStore(store);
+    trackWrites(1);
+    return;
+  }
+
+  const db = getFirestoreDb();
   const ref = doc(db, 'cafes', CAFE_DOC_ID);
-  await updateDoc(ref, sanitizeForFirestore({ ...partial, updated_at }));
+  await updateDoc(ref, sanitizeForFirestore({ ...safePartial, updated_at }));
   trackWrites(1);
 }
 
@@ -517,20 +749,33 @@ export function subscribeBillById(
   const db = getFirestoreDb();
   const ref = doc(db, 'bills', billId);
   trackListenerDelta(1);
-  const unsub = onSnapshot(ref, (snap) => {
-    trackReads(1);
-    onData(snap.exists() ? (snap.data() as Bill) : null);
-  });
+  const unsub = onSnapshot(
+    ref,
+    (snap) => {
+      trackReads(1);
+      onData(snap.exists() ? (snap.data() as Bill) : null);
+    },
+    () => {
+      // Permission denied on stale bill from another device -> gracefully clear
+      onData(null);
+    }
+  );
   return () => {
     unsub();
     trackListenerDelta(-1);
   };
 }
 
-/** Customer Portal (c): Subscribe ONLY to KOTs belonging to myBillId */
+/**
+ * Customer Portal (c): Subscribe ONLY to KOTs belonging to myBillId.
+ * Locked-in Rule: In Live Firebase Mode, queries strictly by `where('guest_uid', '==', guestUid)`
+ * and filters `bill_id` client-side so `resource.data.guest_uid == request.auth.uid` passes
+ * with ZERO composite indexes.
+ */
 export function subscribeKotsByBillId(
   billId: string,
-  onData: (kots: KOT[]) => void
+  onData: (kots: KOT[]) => void,
+  guestUid?: string | null
 ): Unsubscribe {
   if (!IS_FIREBASE_LIVE) {
     let lastHash = '';
@@ -551,15 +796,31 @@ export function subscribeKotsByBillId(
   }
 
   const db = getFirestoreDb();
-  const q = query(collection(db, 'kots'), where('bill_id', '==', billId));
+  const effectiveUid = guestUid || getCurrentAuthUid();
+  if (!effectiveUid) {
+    onData([]);
+    return () => {};
+  }
+
+  const q = query(
+    collection(db, 'kots'),
+    where('guest_uid', '==', effectiveUid)
+  );
   trackListenerDelta(1);
-  const unsub = onSnapshot(q, (snap) => {
-    trackReads(Math.max(1, snap.size));
-    const list = snap.docs
-      .map((d) => d.data() as KOT)
-      .sort((a, b) => a.created_at - b.created_at);
-    onData(list);
-  });
+  const unsub = onSnapshot(
+    q,
+    (snap) => {
+      trackReads(Math.max(1, snap.size));
+      const list = snap.docs
+        .map((d) => d.data() as KOT)
+        .filter((k) => k.bill_id === billId)
+        .sort((a, b) => a.created_at - b.created_at);
+      onData(list);
+    },
+    () => {
+      onData([]);
+    }
+  );
   return () => {
     unsub();
     trackListenerDelta(-1);
@@ -620,20 +881,34 @@ export function subscribeOpenKots(
   };
 }
 
-/** Admin Live Dashboard: Subscribe ONLY to OPEN Bills */
-export function subscribeOpenBills(onData: (bills: Bill[]) => void): Unsubscribe {
+/**
+ * Admin Live Dashboard: Single live listener for BOTH `OPEN` and `PENDING_APPROVAL` bills
+ * (0 extra listeners, 0 composite indexes). Also tracks genuinely new PENDING_APPROVAL arrivals
+ * post-initial hydration so Admin can play a subtle arrival chime.
+ */
+export function subscribeOpenBills(
+  onData: (bills: Bill[], addedPendingIds: string[], isInitial: boolean) => void
+): Unsubscribe {
   if (!IS_FIREBASE_LIVE) {
+    let isInitial = true;
+    let knownPendingIds = new Set<string>();
     let lastHash = '';
     const notify = () => {
       const store = readLocalStore();
-      const open = store.bills
-        .filter((b) => b.status === 'OPEN')
+      const active = store.bills
+        .filter((b) => b.status === 'OPEN' || b.status === 'PENDING_APPROVAL')
         .sort((a, b) => b.created_at - a.created_at);
-      const hash = JSON.stringify(open);
-      if (hash !== lastHash) {
+      const hash = JSON.stringify(active);
+      if (hash !== lastHash || isInitial) {
         lastHash = hash;
-        trackReads(Math.max(1, open.length));
-        onData(open);
+        const pendingNow = active.filter((b) => b.status === 'PENDING_APPROVAL');
+        const addedPendingIds = pendingNow
+          .filter((b) => !knownPendingIds.has(b.bill_id))
+          .map((b) => b.bill_id);
+        knownPendingIds = new Set(pendingNow.map((b) => b.bill_id));
+        trackReads(Math.max(1, active.length));
+        onData(active, addedPendingIds, isInitial);
+        isInitial = false;
       }
     };
     notify();
@@ -641,14 +916,25 @@ export function subscribeOpenBills(onData: (bills: Bill[]) => void): Unsubscribe
   }
 
   const db = getFirestoreDb();
-  const q = query(collection(db, 'bills'), where('status', '==', 'OPEN'));
+  const q = query(
+    collection(db, 'bills'),
+    where('status', 'in', ['OPEN', 'PENDING_APPROVAL'])
+  );
+  let isInitial = true;
+  let knownPendingIds = new Set<string>();
   trackListenerDelta(1);
   const unsub = onSnapshot(q, (snap) => {
     trackReads(Math.max(1, snap.size));
     const list = snap.docs
       .map((d) => d.data() as Bill)
       .sort((a, b) => b.created_at - a.created_at);
-    onData(list);
+    const pendingNow = list.filter((b) => b.status === 'PENDING_APPROVAL');
+    const addedPendingIds = pendingNow
+      .filter((b) => !knownPendingIds.has(b.bill_id))
+      .map((b) => b.bill_id);
+    knownPendingIds = new Set(pendingNow.map((b) => b.bill_id));
+    onData(list, addedPendingIds, isInitial);
+    isInitial = false;
   });
   return () => {
     unsub();
@@ -720,20 +1006,26 @@ export async function getBillOnce(billId: string): Promise<Bill | null> {
     trackReads(1);
     return store.bills.find((b) => b.bill_id === billId) ?? null;
   }
-  const db = getFirestoreDb();
-  const snap = await getDoc(doc(db, 'bills', billId));
-  trackReads(1);
-  return snap.exists() ? (snap.data() as Bill) : null;
+  try {
+    const db = getFirestoreDb();
+    const snap = await getDoc(doc(db, 'bills', billId));
+    trackReads(1);
+    return snap.exists() ? (snap.data() as Bill) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Targeted Session Recovery:
+ * Targeted Session Recovery (Guest-Safe):
  * 1. Check localStorage brewos_bill_{tableId} and do a single getDoc.
- * 2. Only if absent/paid, run ONE targeted query for OPEN bills on that table and match phone client-side.
+ * 2. Only if absent/paid, run ONE single-field query `where('guest_uid', '==', currentUid)`
+ *    and filter table_id / status / phone client-side (zero composite indexes, passes guest rules).
  */
 export async function recoverCustomerSession(
   tableId: string,
-  customerPhone?: string
+  customerPhone?: string,
+  guestUid?: string | null
 ): Promise<Bill | null> {
   const savedBillId = getSavedTableBillId(tableId);
   if (savedBillId) {
@@ -748,18 +1040,42 @@ export async function recoverCustomerSession(
   const normalizedPhone = customerPhone.replace(/\D/g, '');
   if (!normalizedPhone) return null;
 
-  const openOnTable = await fetchOpenBillsForTableOnce(tableId);
-  const matched = openOnTable.find(
-    (b) => b.customer_phone.replace(/\D/g, '') === normalizedPhone
-  );
-  if (matched) {
-    setSavedTableBillId(tableId, matched.bill_id);
-    return matched;
+  if (!IS_FIREBASE_LIVE) {
+    const openOnTable = await fetchOpenBillsForTableOnce(tableId);
+    const matched = openOnTable.find(
+      (b) => b.customer_phone.replace(/\D/g, '') === normalizedPhone
+    );
+    if (matched) {
+      setSavedTableBillId(tableId, matched.bill_id);
+      return matched;
+    }
+    return null;
   }
-  return null;
+
+  const uid = guestUid || (await ensureGuestAnonymousAuth());
+  if (!uid) return null;
+
+  try {
+    const db = getFirestoreDb();
+    const q = query(collection(db, 'bills'), where('guest_uid', '==', uid));
+    const snap = await getDocs(q);
+    trackReads(Math.max(1, snap.size));
+    const matched = snap.docs
+      .map((d) => d.data() as Bill)
+      .filter((b) => b.table_id === tableId && b.status === 'OPEN')
+      .sort((a, b) => b.created_at - a.created_at)
+      .find((b) => b.customer_phone.replace(/\D/g, '') === normalizedPhone);
+    if (matched) {
+      setSavedTableBillId(tableId, matched.bill_id);
+      return matched;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
-/** On-Demand Fetch for Order Portal Assisted Ordering & Recovery */
+/** On-Demand Fetch for Staff Order Portal Assisted Ordering */
 export async function fetchOpenBillsForTableOnce(tableId: string): Promise<Bill[]> {
   if (!IS_FIREBASE_LIVE) {
     const store = readLocalStore();
@@ -781,6 +1097,52 @@ export async function fetchOpenBillsForTableOnce(tableId: string): Promise<Bill[
   return snap.docs
     .map((d) => d.data() as Bill)
     .sort((a, b) => b.created_at - a.created_at);
+}
+
+/**
+ * Anti-spam guard for Public Online Takeaways:
+ * Locked-in Rule: Queries strictly by `where('guest_uid', '==', currentUid)` and filters
+ * source/status/phone client-side so Firestore guest ownership rules pass with ZERO composite indexes.
+ */
+export async function findActiveOnlineTakeawayForPhoneOnce(
+  phoneRaw: string,
+  guestUid?: string | null
+): Promise<Bill | null> {
+  const phone10 = normalize10DigitPhone(phoneRaw);
+  if (!phone10) return null;
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    const matched = store.bills.find(
+      (b) =>
+        b.source === 'ONLINE_TAKEAWAY' &&
+        (b.status === 'PENDING_APPROVAL' || b.status === 'OPEN') &&
+        normalize10DigitPhone(b.customer_phone) === phone10
+    );
+    trackReads(1);
+    return matched ?? null;
+  }
+
+  const uid = guestUid || (await ensureGuestAnonymousAuth());
+  if (!uid) return null;
+
+  try {
+    const db = getFirestoreDb();
+    const q = query(collection(db, 'bills'), where('guest_uid', '==', uid));
+    const snap = await getDocs(q);
+    trackReads(Math.max(1, snap.size));
+    const matched = snap.docs
+      .map((d) => d.data() as Bill)
+      .find(
+        (b) =>
+          b.source === 'ONLINE_TAKEAWAY' &&
+          (b.status === 'OPEN' || b.status === 'PENDING_APPROVAL') &&
+          normalize10DigitPhone(b.customer_phone) === phone10
+      );
+    return matched ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // ============================================================================
@@ -946,6 +1308,48 @@ export async function fetchDailySummariesRangeOnce(
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
+// In-memory session cache for Customer Live Tracker prep-time estimate (max 1 getDoc per local day)
+let cachedTodaySummaryDate: string | null = null;
+let cachedTodaySummaryDoc: DailySummaryDoc | null = null;
+let cachedTodaySummaryLoaded = false;
+
+/**
+ * Performs AT MOST ONE on-demand getDoc on `dailySummaries/{todayLocalDate}` per browser session
+ * (NEVER onSnapshot). Used by Customer Live Tracker to show live Barista/Kitchen prep estimates.
+ */
+export async function fetchTodayDailySummaryOnce(): Promise<DailySummaryDoc | null> {
+  const today = getLocalDateKey();
+  if (cachedTodaySummaryLoaded && cachedTodaySummaryDate === today) {
+    return cachedTodaySummaryDoc;
+  }
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    const docData = store.dailySummaries?.[today] ?? null;
+    trackReads(1);
+    cachedTodaySummaryDate = today;
+    cachedTodaySummaryDoc = docData;
+    cachedTodaySummaryLoaded = true;
+    return docData;
+  }
+
+  try {
+    const db = getFirestoreDb();
+    const snap = await getDoc(doc(db, 'dailySummaries', today));
+    trackReads(1);
+    const docData = snap.exists() ? (snap.data() as DailySummaryDoc) : null;
+    cachedTodaySummaryDate = today;
+    cachedTodaySummaryDoc = docData;
+    cachedTodaySummaryLoaded = true;
+    return docData;
+  } catch {
+    cachedTodaySummaryDate = today;
+    cachedTodaySummaryDoc = null;
+    cachedTodaySummaryLoaded = true;
+    return null;
+  }
+}
+
 /** Single-field orderBy query on customers — loaded strictly when VIP & Retention tab opens */
 export async function fetchTopCustomersOnce(
   maxLimit = 150
@@ -1087,6 +1491,7 @@ export async function backfillPastBillsIntoSummariesOnce(maxBills = 500): Promis
   }
 
   for (const log of auditLogs) {
+    if (log.action !== 'VOID_ITEM') continue;
     const dateKey = getLocalDateKey(log.created_at);
     let summary = summaryMap.get(dateKey);
     if (!summary) {
@@ -1312,60 +1717,168 @@ export async function seedSevenDaySampleOrdersOnce(menuItems?: MenuItem[]): Prom
 }
 
 /**
- * Race-safe daily auto-incrementing Takeaway Token generator (#101, #102, ...).
- * Resets cleanly to #101 each local calendar morning (en-CA YYYY-MM-DD).
+ * Zero-fanout, race-safe daily auto-incrementing Takeaway Token generator (#101, #102, ...).
+ * Stored inside isolated `cafes/default_cafe_counters` (NEVER subscribed with onSnapshot,
+ * and NEVER writes to `cafes/default_cafe`) so public takeaway bursts cause ZERO menu snapshot
+ * fan-out reads across connected guest phones.
+ * Seeds mid-day from `cafes/default_cafe` once if `takeawayTokenDate` is not yet on counters doc.
  */
 export async function allocateTakeawayTokenAtomic(): Promise<string> {
   const today = getLocalDateKey();
 
   if (!IS_FIREBASE_LIVE) {
     const store = readLocalStore();
-    const sameDay = store.cafe.takeawayTokenDate === today;
-    const prevNum = Number(store.cafe.lastTakeawayToken) || 100;
-    const nextNum = sameDay ? Math.max(101, prevNum + 1) : 101;
-    store.cafe = {
-      ...store.cafe,
-      takeawayTokenDate: today,
-      lastTakeawayToken: nextNum,
-      updated_at: Date.now(),
-    };
+    const baseDate = store.takeawayTokenDate ?? store.cafe.takeawayTokenDate;
+    const baseNum =
+      store.takeawayTokenDate !== undefined
+        ? Number(store.lastTakeawayToken) || 100
+        : Number(store.cafe.lastTakeawayToken) || 100;
+    const sameDay = baseDate === today;
+    const nextNum = sameDay ? Math.max(101, baseNum + 1) : 101;
+    store.takeawayTokenDate = today;
+    store.lastTakeawayToken = nextNum;
     writeLocalStore(store);
     trackWrites(1);
     return `#${nextNum}`;
   }
 
   const db = getFirestoreDb();
+  const counterRef = doc(db, 'cafes', COUNTERS_DOC_ID);
   const cafeRef = doc(db, 'cafes', CAFE_DOC_ID);
-  const nextNum = await runTransaction(db, async (tx) => {
-    const snap = await tx.get(cafeRef);
-    const data = snap.exists() ? (snap.data() as CafeDoc) : createInitialCafeDoc();
-    const sameDay = data.takeawayTokenDate === today;
-    const prevNum = Number(data.lastTakeawayToken) || 100;
-    const allocated = sameDay ? Math.max(101, prevNum + 1) : 101;
+  let extraSeedRead = 0;
 
-    if (snap.exists()) {
-      tx.update(cafeRef, {
+  const nextNum = await runTransaction(db, async (tx) => {
+    const counterSnap = await tx.get(counterRef);
+    const counterData = counterSnap.exists()
+      ? (counterSnap.data() as {
+          takeawayTokenDate?: string;
+          lastTakeawayToken?: number;
+        })
+      : {};
+
+    let baseDate = counterData.takeawayTokenDate;
+    let baseNum = Number(counterData.lastTakeawayToken) || 100;
+
+    // One-time safe mid-day seed from cafes/default_cafe if counters doc lacks takeawayTokenDate
+    if (!baseDate) {
+      const cafeSnap = await tx.get(cafeRef);
+      extraSeedRead = 1;
+      if (cafeSnap.exists()) {
+        const cafeData = cafeSnap.data() as CafeDoc;
+        baseDate = cafeData.takeawayTokenDate;
+        baseNum = Number(cafeData.lastTakeawayToken) || 100;
+      }
+    }
+
+    const sameDay = baseDate === today;
+    const allocated = sameDay ? Math.max(101, baseNum + 1) : 101;
+
+    tx.set(
+      counterRef,
+      {
         takeawayTokenDate: today,
         lastTakeawayToken: allocated,
         updated_at: Date.now(),
-      });
-    } else {
-      tx.set(
-        cafeRef,
-        sanitizeForFirestore({
-          ...data,
-          takeawayTokenDate: today,
-          lastTakeawayToken: allocated,
-          updated_at: Date.now(),
-        })
-      );
-    }
+      },
+      { merge: true }
+    );
+    return allocated;
+  });
+
+  trackReads(1 + extraSeedRead);
+  trackWrites(1);
+  return `#${nextNum}`;
+}
+
+/**
+ * Zero-fanout sequential humanized Bill Number allocator (#1001, #1002, ...).
+ * Stored in isolated `cafes/default_cafe_counters` document (NEVER subscribed with onSnapshot)
+ * so incrementing bill numbers causes ZERO fan-out reads to connected customers or tablets.
+ */
+export async function allocateSequentialBillNumberAtomic(): Promise<string> {
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    const prevNum = Math.max(1000, Number(store.lastBillNumber) || 1000);
+    const nextNum = prevNum + 1;
+    store.lastBillNumber = nextNum;
+    writeLocalStore(store);
+    trackWrites(1);
+    return `#${nextNum}`;
+  }
+
+  const db = getFirestoreDb();
+  const counterRef = doc(db, 'cafes', COUNTERS_DOC_ID);
+  const nextNum = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(counterRef);
+    const rawLast = snap.exists()
+      ? Number((snap.data() as { lastBillNumber?: number }).lastBillNumber) || 1000
+      : 1000;
+    const allocated = Math.max(1001, rawLast + 1);
+    tx.set(
+      counterRef,
+      {
+        lastBillNumber: allocated,
+        updated_at: Date.now(),
+      },
+      { merge: true }
+    );
     return allocated;
   });
 
   trackReads(1);
   trackWrites(1);
   return `#${nextNum}`;
+}
+
+/**
+ * Allocates a strictly consecutive, gap-free Indian Financial Year GST Invoice Number
+ * (e.g., "INV/26-27/0001") stored in `cafes/default_cafe_counters` (`invoiceFy`, `lastInvoiceNumber`).
+ * CRITICAL GST RULE: Called ONLY when a bill is settled (`PAID`) — NEVER on open/cancelled orders.
+ */
+export async function allocateGstInvoiceNumberAtomic(
+  timestamp?: number
+): Promise<string> {
+  const fyKey = getIndianFinancialYearKey(timestamp);
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    const nextSeq =
+      store.invoiceFy === fyKey
+        ? Math.max(0, Number(store.lastInvoiceNumber) || 0) + 1
+        : 1;
+    store.invoiceFy = fyKey;
+    store.lastInvoiceNumber = nextSeq;
+    writeLocalStore(store);
+    trackWrites(1);
+    return formatInvoiceNumber(fyKey, nextSeq);
+  }
+
+  const db = getFirestoreDb();
+  const counterRef = doc(db, 'cafes', COUNTERS_DOC_ID);
+  const allocated = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(counterRef);
+    const data = snap.exists()
+      ? (snap.data() as { invoiceFy?: string; lastInvoiceNumber?: number })
+      : {};
+    const nextSeq =
+      data.invoiceFy === fyKey
+        ? Math.max(0, Number(data.lastInvoiceNumber) || 0) + 1
+        : 1;
+    tx.set(
+      counterRef,
+      {
+        invoiceFy: fyKey,
+        lastInvoiceNumber: nextSeq,
+        updated_at: Date.now(),
+      },
+      { merge: true }
+    );
+    return formatInvoiceNumber(fyKey, nextSeq);
+  });
+
+  trackReads(1);
+  trackWrites(1);
+  return allocated;
 }
 
 // ============================================================================
@@ -1382,6 +1895,9 @@ export interface PlaceOrderParams {
   orderType?: OrderType;
   parcelChargeWaived?: boolean;
   cafeSettings?: CafeSettings;
+  pickupTimeLabel?: string;
+  pendingApproval?: boolean;
+  guestUid?: string | null;
 }
 
 export async function placeOrderAtomic(
@@ -1389,6 +1905,14 @@ export async function placeOrderAtomic(
 ): Promise<{ bill: Bill; createdKots: KOT[] }> {
   const now = Date.now();
   const isAddon = Boolean(params.existingBillId);
+  const isPendingApproval = Boolean(params.pendingApproval && !params.existingBillId);
+
+  // Ensure anonymous guest auth UID is stamped on guest orders & propagated to add-on KOTs
+  const isGuestOrigin = params.source === 'QR' || params.source === 'ONLINE_TAKEAWAY';
+  let resolvedGuestUid: string | undefined = params.guestUid || undefined;
+  if (!resolvedGuestUid && isGuestOrigin) {
+    resolvedGuestUid = (await ensureGuestAnonymousAuth()) || undefined;
+  }
 
   // Split cart items by station (BARISTA vs KITCHEN)
   const groupedByStation: Record<Station, CartItem[]> = {
@@ -1409,11 +1933,17 @@ export async function placeOrderAtomic(
     existingBill = await getBillOnce(params.existingBillId);
   }
 
+  // Always preserve existing guest_uid on add-ons (even when staff adds items to a guest's bill!)
+  const billGuestUid = existingBill?.guest_uid || resolvedGuestUid;
+
   const effectiveOrderType: OrderType = existingBill
     ? isTakeawayOrder(existingBill)
       ? 'TAKEAWAY'
       : 'DINE_IN'
-    : params.orderType ?? (params.tableId === 'Takeaway' ? 'TAKEAWAY' : 'DINE_IN');
+    : params.orderType ??
+      (params.source === 'ONLINE_TAKEAWAY' || params.tableId === 'Takeaway'
+        ? 'TAKEAWAY'
+        : 'DINE_IN');
 
   const effectiveTableId =
     effectiveOrderType === 'TAKEAWAY'
@@ -1435,12 +1965,19 @@ export async function placeOrderAtomic(
         ? `Takeaway ${tokenNumber || ''}`.trim()
         : 'Walk-in Guest');
 
+  const resolvedCustomerPhone = existingBill
+    ? existingBill.customer_phone
+    : params.customerPhone.trim();
+
   const billId = existingBill ? existingBill.bill_id : generateShortId('BOS');
+  const displayNumber: string | undefined = existingBill
+    ? existingBill.display_number
+    : await allocateSequentialBillNumberAtomic();
   const newBillItems: BillItem[] = [];
   const createdKots: KOT[] = [];
 
   for (const station of stationsToDispatch) {
-    const kotId = generateShortId('KOT');
+    const kotId = isPendingApproval ? '' : generateShortId('KOT');
     const stationCartItems = groupedByStation[station];
     const kotItems: KOTItem[] = [];
 
@@ -1459,6 +1996,7 @@ export async function placeOrderAtomic(
           ? { original_unit_price: ci.originalUnitPrice }
           : {}),
         ...(ci.promoLabel ? { promo_label: ci.promoLabel } : {}),
+        ...(ci.menuItem.taxExempt ? { taxExempt: true } : {}),
         quantity: ci.quantity,
         modifiers: ci.modifiers,
         note: ci.note,
@@ -1477,22 +2015,29 @@ export async function placeOrderAtomic(
       });
     }
 
-    createdKots.push({
-      kot_id: kotId,
-      bill_id: billId,
-      table_id: effectiveTableId,
-      order_type: effectiveOrderType,
-      token_number: tokenNumber,
-      customer_name: resolvedCustomerName,
-      is_addon: isAddon,
-      source: params.source,
-      station,
-      items: kotItems,
-      status: 'PENDING',
-      bill_paid_early: Boolean(params.prepaidUpi),
-      created_at: now,
-      finished_at: null,
-    });
+    // 0 KOT writes while awaiting Admin approval
+    if (!isPendingApproval) {
+      createdKots.push({
+        kot_id: kotId,
+        bill_id: billId,
+        ...(displayNumber ? { display_number: displayNumber } : {}),
+        table_id: effectiveTableId,
+        order_type: effectiveOrderType,
+        token_number: tokenNumber,
+        ...(params.pickupTimeLabel ? { pickup_time_label: params.pickupTimeLabel } : {}),
+        customer_name: resolvedCustomerName,
+        ...(resolvedCustomerPhone ? { customer_phone: resolvedCustomerPhone } : {}),
+        ...(billGuestUid ? { guest_uid: billGuestUid } : {}),
+        is_addon: isAddon,
+        source: params.source,
+        station,
+        items: kotItems,
+        status: 'PENDING',
+        bill_paid_early: Boolean(params.prepaidUpi),
+        created_at: now,
+        finished_at: null,
+      });
+    }
   }
 
   const combinedItems = existingBill
@@ -1517,16 +2062,28 @@ export async function placeOrderAtomic(
         : existingBill?.parcel_charge ?? 0
       : 0;
 
+  const activeTaxConfig = existingBill?.tax_mode
+    ? resolveBillTaxConfig(existingBill, params.cafeSettings)
+    : resolveTaxConfig(params.cafeSettings);
+
   const totals = computeBillTotals(
     combinedItems,
     discountType,
     discountValue,
-    parcelCharge
+    parcelCharge,
+    activeTaxConfig
   );
+
+  const effectivePrepaid = Boolean(params.prepaidUpi && !isPendingApproval);
+  const prepaidInvoiceNumber =
+    effectivePrepaid && !existingBill
+      ? await allocateGstInvoiceNumberAtomic(now)
+      : existingBill?.invoice_number;
 
   const bill: Bill = existingBill
     ? {
         ...existingBill,
+        ...(billGuestUid ? { guest_uid: billGuestUid } : {}),
         order_type: effectiveOrderType,
         token_number: tokenNumber,
         parcel_charge_waived: parcelWaived,
@@ -1535,24 +2092,32 @@ export async function placeOrderAtomic(
       }
     : {
         bill_id: billId,
+        ...(displayNumber ? { display_number: displayNumber } : {}),
+        ...(prepaidInvoiceNumber ? { invoice_number: prepaidInvoiceNumber } : {}),
         cafe_id: CAFE_DOC_ID,
         table_id: effectiveTableId,
         order_type: effectiveOrderType,
         token_number: tokenNumber,
+        ...(params.pickupTimeLabel ? { pickup_time_label: params.pickupTimeLabel } : {}),
         parcel_charge_waived: parcelWaived,
         customer_name: resolvedCustomerName,
-        customer_phone: params.customerPhone.trim(),
+        customer_phone: resolvedCustomerPhone,
+        ...(billGuestUid ? { guest_uid: billGuestUid } : {}),
         session_token: generateSessionToken(),
         source: params.source,
-        status: params.prepaidUpi ? 'PAID' : 'OPEN',
+        status: isPendingApproval
+          ? 'PENDING_APPROVAL'
+          : effectivePrepaid
+          ? 'PAID'
+          : 'OPEN',
         items: combinedItems,
         discount_type: discountType,
         discount_value: discountValue,
         ...totals,
-        payment_method: params.prepaidUpi ? 'UPI' : null,
+        payment_method: effectivePrepaid ? 'UPI' : null,
         created_at: now,
-        paid_at: params.prepaidUpi ? now : null,
-        ...(params.prepaidUpi ? { paid_month: getLocalMonthKey(now) } : {}),
+        paid_at: effectivePrepaid ? now : null,
+        ...(effectivePrepaid ? { paid_month: getLocalMonthKey(now) } : {}),
       };
 
   const prepaidDateKey = params.prepaidUpi ? getLocalDateKey(now) : '';
@@ -1760,14 +2325,17 @@ export async function settleBillAtomic(
   paymentMethod: PaymentMethod,
   discountType: DiscountType,
   discountValue: number,
-  paymentSplits?: PaymentSplits | null
-): Promise<void> {
+  paymentSplits?: PaymentSplits | null,
+  cafeSettings?: CafeSettings
+): Promise<Bill> {
   const now = Date.now();
+  const billTaxCfg = resolveBillTaxConfig(bill, cafeSettings);
   const totals = computeBillTotals(
     bill.items,
     discountType,
     discountValue,
-    bill.parcel_charge || 0
+    bill.parcel_charge || 0,
+    billTaxCfg
   );
   const normalizedSplits: PaymentSplits | null =
     paymentMethod === 'Split' && paymentSplits
@@ -1782,8 +2350,13 @@ export async function settleBillAtomic(
   const paidMonth = getLocalMonthKey(now);
   const phone10 = normalize10DigitPhone(bill.customer_phone);
 
+  // CRITICAL GST RULE: Allocate gap-free FY invoice_number ONLY on settlement (PAID)
+  const invoiceNumber =
+    bill.invoice_number || (await allocateGstInvoiceNumberAtomic(now));
+
   const updatedBill: Bill = {
     ...bill,
+    invoice_number: invoiceNumber,
     discount_type: discountType,
     discount_value: discountValue,
     ...totals,
@@ -1847,7 +2420,7 @@ export async function settleBillAtomic(
 
     writeLocalStore(store);
     trackWrites(1 + updatedKots + rollupWrites);
-    return;
+    return updatedBill;
   }
 
   const db = getFirestoreDb();
@@ -1908,6 +2481,7 @@ export async function settleBillAtomic(
 
   await batch.commit();
   trackWrites(1 + kotWrites + rollupWrites);
+  return updatedBill;
 }
 
 export async function updateBillDiscount(
@@ -1919,7 +2493,8 @@ export async function updateBillDiscount(
     bill.items,
     discountType,
     discountValue,
-    bill.parcel_charge || 0
+    bill.parcel_charge || 0,
+    resolveBillTaxConfig(bill)
   );
   const updated: Bill = {
     ...bill,
@@ -1969,7 +2544,8 @@ export async function mergeBillsAtomic(
     mergedItems,
     primaryBill.discount_type,
     primaryBill.discount_value,
-    combinedParcel
+    combinedParcel,
+    resolveBillTaxConfig(primaryBill)
   );
   const updatedPrimary: Bill = {
     ...primaryBill,
@@ -1990,6 +2566,9 @@ export async function mergeBillsAtomic(
         return {
           ...k,
           bill_id: primaryBill.bill_id,
+          ...(primaryBill.display_number
+            ? { display_number: primaryBill.display_number }
+            : {}),
           customer_name: mergedName,
         };
       }
@@ -2018,6 +2597,9 @@ export async function mergeBillsAtomic(
     kotSnap.docs.forEach((kd) => {
       batch.update(kd.ref, {
         bill_id: primaryBill.bill_id,
+        ...(primaryBill.display_number
+          ? { display_number: primaryBill.display_number }
+          : {}),
         customer_name: mergedName,
       });
       extraWrites += 1;
@@ -2092,7 +2674,8 @@ export async function voidBillItemAtomic(
     updatedItems,
     bill.discount_type,
     bill.discount_value,
-    hasRemainingItems ? bill.parcel_charge || 0 : 0
+    hasRemainingItems ? bill.parcel_charge || 0 : 0,
+    resolveBillTaxConfig(bill)
   );
   const updatedBill: Bill = {
     ...bill,
@@ -2148,37 +2731,323 @@ export async function voidBillItemAtomic(
   trackWrites(3);
 }
 
+/**
+ * Batch-clears stale early-paid KDS tickets (status !== 'FINISHED' && bill_paid_early)
+ * WITHOUT modifying dailySummaries.kotStats SLA metrics.
+ */
+export async function clearStalePaidKotsOnce(kotIds: string[]): Promise<number> {
+  if (kotIds.length === 0) return 0;
+  const now = Date.now();
+  const idSet = new Set(kotIds);
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    let updated = 0;
+    store.kots = store.kots.map((k) => {
+      if (idSet.has(k.kot_id) && k.status !== 'FINISHED') {
+        updated += 1;
+        return { ...k, status: 'FINISHED', finished_at: now };
+      }
+      return k;
+    });
+    if (updated > 0) {
+      writeLocalStore(store);
+      trackWrites(updated);
+    }
+    return updated;
+  }
+
+  const db = getFirestoreDb();
+  const batch = writeBatch(db);
+  for (const kotId of idSet) {
+    batch.update(doc(db, 'kots', kotId), {
+      status: 'FINISHED',
+      finished_at: now,
+    });
+  }
+  await batch.commit();
+  trackWrites(idSet.size);
+  return idSet.size;
+}
+
+/**
+ * Approves a `PENDING_APPROVAL` online takeaway:
+ * Atomically flips Bill status to `OPEN` and writes Kitchen/Barista KOTs in one single batch.
+ */
+export async function approvePendingTakeawayAtomic(bill: Bill): Promise<KOT[]> {
+  if (bill.status !== 'PENDING_APPROVAL') return [];
+  const now = Date.now();
+  const activeItems = (bill.items || []).filter((i) => !i.voided);
+
+  const byStation: Record<Station, BillItem[]> = {
+    KITCHEN: [],
+    BARISTA: [],
+  };
+  for (const item of activeItems) {
+    byStation[item.station].push(item);
+  }
+
+  const stationsToDispatch = (['KITCHEN', 'BARISTA'] as Station[]).filter(
+    (st) => byStation[st].length > 0
+  );
+
+  const createdKots: KOT[] = [];
+  const itemKotMap = new Map<string, string>();
+
+  for (const station of stationsToDispatch) {
+    const kotId = generateShortId('KOT');
+    const kotItems: KOTItem[] = byStation[station].map((bi) => {
+      itemKotMap.set(bi.uid, kotId);
+      return {
+        uid: bi.uid,
+        menu_item_id: bi.menu_item_id,
+        name: bi.name,
+        quantity: bi.quantity,
+        modifiers: bi.modifiers,
+        note: bi.note,
+        dietary: bi.dietary,
+      };
+    });
+
+    createdKots.push({
+      kot_id: kotId,
+      bill_id: bill.bill_id,
+      ...(bill.display_number ? { display_number: bill.display_number } : {}),
+      table_id: bill.table_id || 'Takeaway',
+      order_type: 'TAKEAWAY',
+      token_number: bill.token_number ?? null,
+      ...(bill.pickup_time_label ? { pickup_time_label: bill.pickup_time_label } : {}),
+      customer_name: bill.customer_name,
+      ...(bill.customer_phone ? { customer_phone: bill.customer_phone } : {}),
+      ...(bill.guest_uid ? { guest_uid: bill.guest_uid } : {}),
+      is_addon: false,
+      source: bill.source,
+      station,
+      items: kotItems,
+      status: 'PENDING',
+      bill_paid_early: false,
+      created_at: now,
+      finished_at: null,
+    });
+  }
+
+  const updatedBill: Bill = {
+    ...bill,
+    status: 'OPEN',
+    items: bill.items.map((bi) =>
+      itemKotMap.has(bi.uid) ? { ...bi, kot_id: itemKotMap.get(bi.uid)! } : bi
+    ),
+  };
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    store.bills = store.bills.map((b) =>
+      b.bill_id === bill.bill_id ? updatedBill : b
+    );
+    store.kots.push(...createdKots);
+    writeLocalStore(store);
+    trackWrites(1 + createdKots.length);
+    return createdKots;
+  }
+
+  const db = getFirestoreDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
+  for (const kot of createdKots) {
+    batch.set(doc(db, 'kots', kot.kot_id), sanitizeForFirestore(kot));
+  }
+  await batch.commit();
+  trackWrites(1 + createdKots.length);
+  return createdKots;
+}
+
+/**
+ * Rejects a `PENDING_APPROVAL` takeaway OR cancels an `OPEN` takeaway (e.g., No-Show).
+ * Marks bill `CANCELLED` (excluded from revenue, Z-Report, and GST CSV), closes any active
+ * child KOTs without distorting kitchen SLA stats, and writes an immutable audit log entry.
+ */
+export async function cancelTakeawayBillAtomic(
+  bill: Bill,
+  reason: string,
+  actorRole: AdminRole
+): Promise<void> {
+  const now = Date.now();
+  const cleanReason = reason.trim() || 'Cancelled by cafe';
+  const updatedBill: Bill = {
+    ...bill,
+    status: 'CANCELLED',
+    cancel_reason: cleanReason,
+    cancelled_at: now,
+  };
+
+  const tokenLabel = bill.token_number
+    ? `PARCEL ${bill.token_number}`
+    : formatBillNumber(bill);
+
+  const auditEntry: AuditLog = {
+    log_id: generateShortId('AUD'),
+    action: 'CANCEL_TAKEAWAY',
+    bill_id: bill.bill_id,
+    table_id: bill.table_id,
+    item_name: `${tokenLabel} · ${bill.customer_name}`,
+    item_amount: bill.total,
+    reason: cleanReason,
+    actor_role: actorRole,
+    created_at: now,
+  };
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    store.bills = store.bills.map((b) =>
+      b.bill_id === bill.bill_id ? updatedBill : b
+    );
+    let closedKots = 0;
+    store.kots = store.kots.map((k) => {
+      if (k.bill_id === bill.bill_id && k.status !== 'FINISHED') {
+        closedKots += 1;
+        return { ...k, status: 'FINISHED', finished_at: now };
+      }
+      return k;
+    });
+    store.auditLogs.unshift(auditEntry);
+    writeLocalStore(store);
+    trackWrites(2 + closedKots);
+    return;
+  }
+
+  const db = getFirestoreDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
+  batch.set(doc(db, 'auditLogs', auditEntry.log_id), sanitizeForFirestore(auditEntry));
+
+  let closedKots = 0;
+  // Pending approval bills never have KOTs yet, so skip the KOT read to save quota
+  if (bill.status !== 'PENDING_APPROVAL') {
+    const kotSnap = await getDocs(
+      query(collection(db, 'kots'), where('bill_id', '==', bill.bill_id))
+    );
+    trackReads(Math.max(1, kotSnap.size));
+    kotSnap.docs.forEach((kd) => {
+      const k = kd.data() as KOT;
+      if (k.status !== 'FINISHED') {
+        batch.update(kd.ref, { status: 'FINISHED', finished_at: now });
+        closedKots += 1;
+      }
+    });
+  }
+
+  await batch.commit();
+  trackWrites(2 + closedKots);
+}
+
 // ============================================================================
-// Service Requests (Need Water, Call Waiter, Ask for Bill)
+// Service Requests (Need Water, Call Waiter, Ask for Bill) — Deduplicated
 // ============================================================================
+function buildDeterministicServiceReqId(
+  tableId: string,
+  billId: string | null,
+  type: ServiceRequestType
+): string {
+  const cleanTable = tableId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanBill = (billId || 'NONE').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `REQ_${cleanTable}_${cleanBill}_${type}`;
+}
+
 export async function createServiceRequest(params: {
   tableId: string;
   billId: string | null;
   customerName: string;
   type: ServiceRequestType;
-}): Promise<ServiceRequest> {
+  guestUid?: string | null;
+}): Promise<{ request: ServiceRequest; alreadyPending: boolean }> {
+  const now = Date.now();
+  const guestUid = params.guestUid || (await ensureGuestAnonymousAuth()) || undefined;
+  const deterministicId = buildDeterministicServiceReqId(
+    params.tableId,
+    params.billId,
+    params.type
+  );
+
   const req: ServiceRequest = {
-    req_id: generateShortId('REQ'),
+    req_id: deterministicId,
     table_id: params.tableId,
     bill_id: params.billId,
+    ...(guestUid ? { guest_uid: guestUid } : {}),
     customer_name: params.customerName,
     type: params.type,
     resolved: false,
-    created_at: Date.now(),
+    created_at: now,
   };
 
   if (!IS_FIREBASE_LIVE) {
     const store = readLocalStore();
-    store.serviceRequests.unshift(req);
+    const existingIdx = store.serviceRequests.findIndex(
+      (r) =>
+        !r.resolved &&
+        (r.req_id === deterministicId ||
+          (r.table_id === params.tableId &&
+            (r.bill_id || null) === (params.billId || null) &&
+            r.type === params.type))
+    );
+    if (existingIdx >= 0) {
+      const updatedReq: ServiceRequest = {
+        ...store.serviceRequests[existingIdx],
+        ...(guestUid ? { guest_uid: guestUid } : {}),
+        customer_name: params.customerName,
+        created_at: now,
+      };
+      store.serviceRequests[existingIdx] = updatedReq;
+      writeLocalStore(store);
+      trackWrites(1);
+      return { request: updatedReq, alreadyPending: true };
+    }
+
+    // Replace resolved doc with same deterministic ID or unshift fresh alert
+    store.serviceRequests = [
+      req,
+      ...store.serviceRequests.filter((r) => r.req_id !== deterministicId),
+    ];
     writeLocalStore(store);
     trackWrites(1);
-    return req;
+    return { request: req, alreadyPending: false };
   }
 
   const db = getFirestoreDb();
-  await setDoc(doc(db, 'serviceRequests', req.req_id), sanitizeForFirestore(req));
+  const docRef = doc(db, 'serviceRequests', deterministicId);
+  try {
+    const existingSnap = await getDoc(docRef);
+    trackReads(1);
+
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as ServiceRequest;
+      if (!existingData.resolved) {
+        const updatedReq: ServiceRequest = {
+          ...existingData,
+          ...(guestUid ? { guest_uid: guestUid } : {}),
+          customer_name: params.customerName,
+          created_at: now,
+        };
+        await updateDoc(docRef, {
+          ...(guestUid ? { guest_uid: guestUid } : {}),
+          customer_name: params.customerName,
+          created_at: now,
+        });
+        trackWrites(1);
+        return { request: updatedReq, alreadyPending: true };
+      }
+    }
+  } catch {
+    // If previous resolved alert had another guest_uid, create a fresh guest-scoped ID
+    const fallbackId = `${deterministicId}_${(guestUid || 'g').slice(0, 6)}`;
+    const fallbackReq: ServiceRequest = { ...req, req_id: fallbackId };
+    await setDoc(doc(db, 'serviceRequests', fallbackId), sanitizeForFirestore(fallbackReq));
+    trackWrites(1);
+    return { request: fallbackReq, alreadyPending: false };
+  }
+
+  await setDoc(docRef, sanitizeForFirestore(req));
   trackWrites(1);
-  return req;
+  return { request: req, alreadyPending: false };
 }
 
 export async function resolveServiceRequest(reqId: string): Promise<void> {
@@ -2195,4 +3064,136 @@ export async function resolveServiceRequest(reqId: string): Promise<void> {
   const db = getFirestoreDb();
   await updateDoc(doc(db, 'serviceRequests', reqId), { resolved: true });
   trackWrites(1);
+}
+
+// ============================================================================
+// Petty Cash / Daily Expense Register (Staff-Only, Strictly On-Demand — 0 onSnapshot)
+// ============================================================================
+
+/** On-demand single-field query for expenses on a specific YYYY-MM-DD local date */
+export async function fetchExpensesByDateOnce(
+  dateKey: string
+): Promise<ExpenseDoc[]> {
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    const list = (store.expenses || [])
+      .filter((e) => (e.date || getLocalDateKey(e.created_at)) === dateKey)
+      .sort((a, b) => b.created_at - a.created_at);
+    trackReads(Math.max(1, list.length));
+    return list;
+  }
+
+  const db = getFirestoreDb();
+  const q = query(collection(db, 'expenses'), where('date', '==', dateKey));
+  const snap = await getDocs(q);
+  trackReads(Math.max(1, snap.size));
+  return snap.docs
+    .map((d) => d.data() as ExpenseDoc)
+    .sort((a, b) => b.created_at - a.created_at);
+}
+
+/**
+ * Logs a petty cash / counter expense and atomically increments `cashExpensesTotal` (if Cash)
+ * or `otherExpensesTotal` (if UPI) on `dailySummaries/{date}` in the same writeBatch.
+ */
+export async function logExpenseAtomic(params: {
+  date?: string;
+  amount: number;
+  category: ExpenseCategory;
+  payment_mode: ExpensePaymentMode;
+  note: string;
+  recorded_by: 'Cashier' | 'Owner';
+}): Promise<ExpenseDoc> {
+  const now = Date.now();
+  const dateKey = params.date || getLocalDateKey(now);
+  const amount = roundMoney(Math.max(0, Number(params.amount) || 0));
+  if (amount <= 0) {
+    throw new Error('Expense amount must be greater than ₹0.');
+  }
+
+  const entry: ExpenseDoc = {
+    id: generateShortId('EXP'),
+    date: dateKey,
+    amount,
+    category: params.category,
+    payment_mode: params.payment_mode,
+    note: params.note.trim().slice(0, 140),
+    recorded_by: params.recorded_by,
+    created_at: now,
+  };
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    store.expenses = [entry, ...(store.expenses || [])];
+    const summary =
+      store.dailySummaries[dateKey] || createEmptyDailySummary(dateKey);
+    applyExpenseToDailySummary(summary, entry, 1);
+    store.dailySummaries[dateKey] = summary;
+    writeLocalStore(store);
+    trackWrites(2);
+    return entry;
+  }
+
+  const db = getFirestoreDb();
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'expenses', entry.id), sanitizeForFirestore(entry));
+  batch.set(
+    doc(db, 'dailySummaries', dateKey),
+    {
+      date: dateKey,
+      dayOfWeek: getDayOfWeekFromDateKey(dateKey),
+      ...(entry.payment_mode === 'Cash'
+        ? { cashExpensesTotal: increment(amount) }
+        : { otherExpensesTotal: increment(amount) }),
+      expensesCount: increment(1),
+      updated_at: now,
+    },
+    { merge: true }
+  );
+  await batch.commit();
+  trackWrites(2);
+  return entry;
+}
+
+/**
+ * Owner-only delete: removes an expense doc and atomically reverses the dailySummaries rollup
+ * in the same writeBatch.
+ */
+export async function deleteExpenseAtomic(expense: ExpenseDoc): Promise<void> {
+  const now = Date.now();
+  const dateKey = expense.date || getLocalDateKey(expense.created_at);
+  const amount = roundMoney(Math.max(0, Number(expense.amount) || 0));
+
+  if (!IS_FIREBASE_LIVE) {
+    const store = readLocalStore();
+    const exists = (store.expenses || []).some((e) => e.id === expense.id);
+    if (!exists) return;
+    store.expenses = (store.expenses || []).filter((e) => e.id !== expense.id);
+    const summary =
+      store.dailySummaries[dateKey] || createEmptyDailySummary(dateKey);
+    applyExpenseToDailySummary(summary, expense, -1);
+    store.dailySummaries[dateKey] = summary;
+    writeLocalStore(store);
+    trackWrites(2);
+    return;
+  }
+
+  const db = getFirestoreDb();
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'expenses', expense.id));
+  batch.set(
+    doc(db, 'dailySummaries', dateKey),
+    {
+      date: dateKey,
+      dayOfWeek: getDayOfWeekFromDateKey(dateKey),
+      ...(expense.payment_mode === 'Cash'
+        ? { cashExpensesTotal: increment(-amount) }
+        : { otherExpensesTotal: increment(-amount) }),
+      expensesCount: increment(-1),
+      updated_at: now,
+    },
+    { merge: true }
+  );
+  await batch.commit();
+  trackWrites(2);
 }

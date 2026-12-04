@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowRightLeft,
@@ -21,6 +21,7 @@ import {
   PaymentSplits,
 } from '../../types/brewos';
 import {
+  cancelTakeawayBillAtomic,
   mergeBillsAtomic,
   settleBillAtomic,
   transferBillTableAtomic,
@@ -31,11 +32,19 @@ import {
   buildRawBTIntentUrl,
   buildWhatsAppBillUrl,
   computeBillTotals,
+  formatBillNumber,
   formatINR,
+  formatPrimaryInvoiceNumber,
+  isOnlineTakeawayOrder,
   isTakeawayOrder,
   normalizePaymentMethod,
   roundMoney,
 } from '../../utils/billing';
+import {
+  formatHalfGstRate,
+  getInclusiveTaxBannerText,
+  resolveBillTaxConfig,
+} from '../../utils/taxMath';
 import { getEffectiveUpiPayeeName, isValidUpiId } from '../../utils/upi';
 import { DietaryMark } from '../shared/DietaryMark';
 import { ThermalReceiptModal } from '../shared/ThermalReceiptModal';
@@ -88,8 +97,27 @@ export function BillDetailDrawer({
   const [voidTargetUid, setVoidTargetUid] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState('');
 
+  // Cancel / No-Show Takeaway Modal
+  const [showCancelTakeaway, setShowCancelTakeaway] = useState(false);
+  const [cancelReason, setCancelReason] = useState('Customer No-Show');
+
   // Thermal Receipt Modal
   const [showReceipt, setShowReceipt] = useState(false);
+
+  // Escape closes innermost sub-modal or drawer (ThermalReceiptModal handles its own Escape)
+  useEffect(() => {
+    if (showReceipt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (voidTargetUid) setVoidTargetUid(null);
+      else if (showCancelTakeaway) setShowCancelTakeaway(false);
+      else if (showTransfer) setShowTransfer(false);
+      else if (showMerge) setShowMerge(false);
+      else onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showReceipt, voidTargetUid, showCancelTakeaway, showTransfer, showMerge, onClose]);
 
   const isCashier = role === 'CASHIER';
 
@@ -110,6 +138,11 @@ export function BillDetailDrawer({
 
   const parcelCharge = roundMoney(Math.max(0, bill.parcel_charge || 0));
   const takeaway = isTakeawayOrder(bill);
+  const billTaxConfig = useMemo(
+    () => resolveBillTaxConfig(bill, cafe.settings),
+    [bill, cafe.settings]
+  );
+  const halfGstLabel = formatHalfGstRate(billTaxConfig.gstRatePercent);
 
   const previewTotals = useMemo(
     () =>
@@ -117,9 +150,10 @@ export function BillDetailDrawer({
         bill.items,
         discountType,
         sanitizedDiscountValue,
-        parcelCharge
+        parcelCharge,
+        billTaxConfig
       ),
-    [bill.items, discountType, sanitizedDiscountValue, parcelCharge]
+    [bill.items, discountType, sanitizedDiscountValue, parcelCharge, billTaxConfig]
   );
 
   // Parse Split Payment fields safely
@@ -230,7 +264,8 @@ export function BillDetailDrawer({
         paymentMethod,
         discountType,
         sanitizedDiscountValue,
-        paymentMethod === 'Split' ? parsedSplits.splits : null
+        paymentMethod === 'Split' ? parsedSplits.splits : null,
+        cafe.settings
       );
       onClose();
     } finally {
@@ -280,6 +315,20 @@ export function BillDetailDrawer({
     }
   };
 
+  const handleCancelTakeawayConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const reason = cancelReason.trim();
+    if (reason.length < 3) return;
+    setBusy(true);
+    try {
+      await cancelTakeawayBillAtomic(bill, reason, role);
+      setShowCancelTakeaway(false);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const otherBillsOnSameTable = siblingTableBills.filter(
     (b) => b.bill_id !== bill.bill_id
   );
@@ -297,19 +346,33 @@ export function BillDetailDrawer({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               {takeaway ? (
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg bg-[#6D28D9] text-white font-mono text-sm font-bold tracking-tight">
-                  PARCEL {bill.token_number || ''}
-                </span>
+                <>
+                  {isOnlineTakeawayOrder(bill) && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#9A4D1A] text-white text-xs font-bold">
+                      ONLINE
+                    </span>
+                  )}
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg bg-[#6D28D9] text-white font-mono text-sm font-bold tracking-tight whitespace-nowrap">
+                    {`PARCEL ${bill.token_number || ''}`.trim()}
+                  </span>
+                </>
               ) : (
                 <span className="font-display text-xl font-bold text-[#1C1613]">
                   {bill.table_id}
                 </span>
               )}
-              <span className="text-xs text-[#6E6359] font-mono">
-                · {bill.bill_id}
+              <span className="text-xs text-[#6E6359] font-mono tabular-nums whitespace-nowrap">
+                · {formatPrimaryInvoiceNumber(bill)}
               </span>
               <span className="text-xs text-[#9A4D1A] font-medium">
-                · {bill.source === 'QR' ? 'QR Order' : bill.source === 'ORDER_PORTAL' ? 'Staff KDS' : 'Counter POS'}
+                ·{' '}
+                {bill.source === 'ONLINE_TAKEAWAY'
+                  ? `Online Takeaway${bill.pickup_time_label ? ` (${bill.pickup_time_label})` : ''}`
+                  : bill.source === 'QR'
+                  ? 'QR Order'
+                  : bill.source === 'ORDER_PORTAL'
+                  ? 'Staff KDS'
+                  : 'Counter POS'}
               </span>
             </div>
             <p className="text-sm font-medium text-[#1C1613] mt-0.5">
@@ -331,8 +394,8 @@ export function BillDetailDrawer({
           </button>
         </div>
 
-        {/* Table Operations Bar */}
-        {(!takeaway || otherBillsOnSameTable.length > 0) && (
+        {/* Table & Takeaway Operations Bar */}
+        {(!takeaway || otherBillsOnSameTable.length > 0 || takeaway) && (
           <div className="px-5 py-2.5 border-b border-[#EAE4D9] bg-white flex flex-wrap gap-2">
             {!takeaway && (
               <button
@@ -341,7 +404,7 @@ export function BillDetailDrawer({
                   setTransferTarget(bill.table_id);
                   setShowTransfer(true);
                 }}
-                className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+                className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
               >
                 <ArrowRightLeft className="w-3.5 h-3.5 text-[#9A4D1A]" />
                 <span>Transfer Table</span>
@@ -352,10 +415,24 @@ export function BillDetailDrawer({
               <button
                 type="button"
                 onClick={() => setShowMerge(true)}
-                className="min-h-[40px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+                className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
               >
                 <GitMerge className="w-3.5 h-3.5 text-[#9A4D1A]" />
                 <span>Merge Bills ({otherBillsOnSameTable.length} other)</span>
+              </button>
+            )}
+
+            {takeaway && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCancelReason('Customer No-Show');
+                  setShowCancelTakeaway(true);
+                }}
+                className="min-h-[44px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-[#B91C1C] flex items-center gap-1.5"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>Cancel / No-Show</span>
               </button>
             )}
           </div>
@@ -401,6 +478,11 @@ export function BillDetailDrawer({
                               {item.quantity}×
                             </span>
                             {item.name}
+                            {item.taxExempt && billTaxConfig.taxMode !== 'NONE' && (
+                              <span className="ml-1.5 text-[11px] font-normal text-[#6E6359]">
+                                (0% GST)
+                              </span>
+                            )}
                           </p>
                         </div>
                         {item.modifiers.length > 0 && (
@@ -414,7 +496,7 @@ export function BillDetailDrawer({
                           </p>
                         )}
                         {item.voided && (
-                          <p className="text-[11px] font-semibold text-[#B91C1C] mt-1">
+                          <p className="text-xs font-semibold text-[#B91C1C] mt-1">
                             Voided · Reason: {item.void_reason}
                           </p>
                         )}
@@ -436,9 +518,10 @@ export function BillDetailDrawer({
                               setVoidReason('');
                             }}
                             title="Void item (logged to Audit)"
-                            className="min-h-[36px] min-w-[36px] rounded-lg border border-rose-200 text-[#B91C1C] hover:bg-rose-50 flex items-center justify-center"
+                            aria-label={`Void ${item.name}`}
+                            className="min-h-[44px] min-w-[44px] rounded-lg border border-rose-200 text-[#B91C1C] hover:bg-rose-50 flex items-center justify-center"
                           >
-                            <Ban className="w-3.5 h-3.5" />
+                            <Ban className="w-4 h-4" />
                           </button>
                         )}
                       </div>
@@ -473,7 +556,7 @@ export function BillDetailDrawer({
                     setDiscountType(type);
                     if (type === 'NONE') setDiscountValue(0);
                   }}
-                  className={`min-h-[40px] rounded-xl text-xs font-semibold border transition-colors ${
+                  className={`min-h-[44px] rounded-xl text-xs font-semibold border transition-colors ${
                     discountType === type
                       ? 'bg-[#1C1613] border-[#1C1613] text-white'
                       : 'bg-white border-[#E2DACD] text-[#1C1613]'
@@ -580,7 +663,7 @@ export function BillDetailDrawer({
                       <button
                         type="button"
                         onClick={() => fillRemainingFor(field.key)}
-                        className="min-h-[44px] px-2.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-[11px] font-semibold text-[#1C1613] whitespace-nowrap shrink-0"
+                        className="min-h-[44px] px-2.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] whitespace-nowrap shrink-0"
                       >
                         Fill Remaining
                       </button>
@@ -630,7 +713,7 @@ export function BillDetailDrawer({
                   upiId={cafe.settings.upiId!}
                   payeeName={upiPayeeName}
                   amount={upiQrAmount}
-                  billId={bill.bill_id}
+                  billId={formatBillNumber(bill)}
                   heading={
                     paymentMethod === 'Split'
                       ? 'Scan to Pay UPI Split via UPI'
@@ -646,7 +729,7 @@ export function BillDetailDrawer({
                       <p className="text-xs font-semibold text-[#1C1613]">
                         Merchant UPI ID not configured
                       </p>
-                      <p className="text-[11px] text-[#6E6359]">
+                      <p className="text-xs text-[#6E6359]">
                         Add your UPI ID in Settings to display an instant dynamic payment QR here.
                       </p>
                     </div>
@@ -655,7 +738,7 @@ export function BillDetailDrawer({
                     <button
                       type="button"
                       onClick={onOpenUpiSettings}
-                      className="min-h-[38px] px-3 rounded-lg bg-[#1C1613] text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      className="min-h-[44px] px-3 rounded-lg bg-[#1C1613] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     >
                       <Settings className="w-3.5 h-3.5" />
                       <span>Configure</span>
@@ -687,18 +770,35 @@ export function BillDetailDrawer({
                   </span>
                 </div>
               )}
-              <div className="flex justify-between">
-                <span>CGST (2.5%)</span>
-                <span className="font-mono tabular-nums">
-                  {formatINR(previewTotals.cgst_amount)}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span>SGST (2.5%)</span>
-                <span className="font-mono tabular-nums">
-                  {formatINR(previewTotals.sgst_amount)}
-                </span>
-              </div>
+              {billTaxConfig.taxMode === 'INCLUSIVE' && (
+                <div className="flex justify-between">
+                  <span>Taxable Value</span>
+                  <span className="font-mono tabular-nums">
+                    {formatINR(previewTotals.taxable_value)}
+                  </span>
+                </div>
+              )}
+              {billTaxConfig.taxMode !== 'NONE' && (
+                <>
+                  <div className="flex justify-between">
+                    <span>CGST ({halfGstLabel})</span>
+                    <span className="font-mono tabular-nums">
+                      {formatINR(previewTotals.cgst_amount)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>SGST ({halfGstLabel})</span>
+                    <span className="font-mono tabular-nums">
+                      {formatINR(previewTotals.sgst_amount)}
+                    </span>
+                  </div>
+                </>
+              )}
+              {billTaxConfig.taxMode === 'INCLUSIVE' && (
+                <p className="text-[11px] text-[#6E6359] pt-0.5">
+                  {getInclusiveTaxBannerText(billTaxConfig)}
+                </p>
+              )}
               <div className="flex justify-between text-lg font-bold text-[#1C1613] pt-2 border-t border-[#EAE4D9]">
                 <span>Grand Total</span>
                 <span className="font-mono tabular-nums">
@@ -770,7 +870,9 @@ export function BillDetailDrawer({
             </h4>
             <p className="text-xs text-[#6E6359]">
               Select other open bills on {bill.table_id} to combine into{' '}
-              <span className="font-mono font-semibold text-[#1C1613]">{bill.bill_id}</span>.
+              <span className="font-mono font-semibold text-[#1C1613] tabular-nums whitespace-nowrap">
+                {formatBillNumber(bill)}
+              </span>.
             </p>
             <div className="space-y-2">
               {otherBillsOnSameTable.map((ob) => {
@@ -796,7 +898,9 @@ export function BillDetailDrawer({
                       <p className="text-sm font-semibold text-[#1C1613]">
                         {ob.customer_name}
                       </p>
-                      <p className="text-xs text-[#6E6359] font-mono">{ob.bill_id}</p>
+                      <p className="text-xs text-[#6E6359] font-mono tabular-nums whitespace-nowrap">
+                        {formatBillNumber(ob)}
+                      </p>
                     </div>
                     <span className="font-mono text-sm font-bold tabular-nums">
                       {formatINR(ob.total)}
@@ -907,6 +1011,68 @@ export function BillDetailDrawer({
                 className="min-h-[44px] rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-40 text-white text-sm font-semibold"
               >
                 Confirm Void
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Cancel / No-Show Takeaway Sub-Modal */}
+      {showCancelTakeaway && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleCancelTakeawayConfirm}
+            className="w-full max-w-md bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4"
+          >
+            <div>
+              <h4 className="text-base font-bold text-[#B91C1C]">
+                Cancel Takeaway / Mark No-Show
+              </h4>
+              <p className="text-xs text-[#6E6359] mt-0.5">
+                Marks this takeaway as Cancelled, clears active KDS tickets, and logs to the Owner Audit Trail without inflating revenue.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {['Customer No-Show', 'Guest Cancelled', 'Out of Stock'].map(
+                (preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setCancelReason(preset)}
+                    className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold ${
+                      cancelReason === preset
+                        ? 'bg-[#B91C1C] border-[#B91C1C] text-white'
+                        : 'bg-[#FAF8F4] border-[#E2DACD] text-[#1C1613]'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                )
+              )}
+            </div>
+            <input
+              type="text"
+              required
+              minLength={3}
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="Cancellation reason..."
+              className="w-full min-h-[46px] px-3.5 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-sm outline-none focus:border-[#B91C1C]"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCancelTakeaway(false)}
+                className="min-h-[44px] rounded-xl border border-[#D8D0C3] text-sm font-semibold"
+              >
+                Keep Open
+              </button>
+              <button
+                type="submit"
+                disabled={cancelReason.trim().length < 3 || busy}
+                className="min-h-[44px] rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-40 text-white text-sm font-semibold"
+              >
+                Confirm Cancel
               </button>
             </div>
           </form>

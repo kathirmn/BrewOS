@@ -6,6 +6,13 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --brewos-accent: #9A4D1A;
+  --brewos-accent-hover: #7F3D13;
+  --brewos-accent-soft: rgba(154, 77, 26, 0.1);
+  --brewos-accent-border: rgba(154, 77, 26, 0.28);
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
@@ -16,6 +23,25 @@
     font-family: var(--font-display);
     text-wrap: balance;
   }
+}
+
+.bg-brand-accent {
+  background-color: var(--brewos-accent);
+}
+.bg-brand-accent:hover {
+  background-color: var(--brewos-accent-hover);
+}
+.text-brand-accent {
+  color: var(--brewos-accent);
+}
+.border-brand-accent {
+  border-color: var(--brewos-accent);
+}
+.bg-brand-accent-soft {
+  background-color: var(--brewos-accent-soft);
+}
+.border-brand-accent-soft {
+  border-color: var(--brewos-accent-border);
 }
 
 .tabular-nums {

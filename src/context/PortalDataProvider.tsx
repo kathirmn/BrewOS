@@ -1,32 +1,50 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bill,
   CafeDoc,
+  CafePrivateDoc,
   DbTelemetry,
   KOT,
   PortalType,
   ServiceRequest,
+  SyncHealthState,
 } from '../types/brewos';
 import {
+  ensureGuestAnonymousAuth,
+  IS_FIREBASE_LIVE,
+  StaffAuthSnapshot,
+  subscribeStaffAuthState,
+} from '../services/auth';
+import {
   getTelemetrySnapshot,
+  migrateLegacyPrivateConfigIfNeeded,
   subscribeBillById,
   subscribeCafeDoc,
+  subscribeCafePrivateDoc,
   subscribeKotsByBillId,
   subscribeOpenBills,
   subscribeOpenKots,
   subscribeTelemetry,
   subscribeUnresolvedServiceRequests,
 } from '../services/db';
+import { applyBrandAccentCssVars } from '../utils/brandTheme';
 
 interface PortalDataContextValue {
   cafe: CafeDoc | null;
+  cafePrivate: CafePrivateDoc | null;
+  cafePrivateLoaded: boolean;
+  staffAuthState: StaffAuthSnapshot;
+  guestUid: string | null;
+  syncHealth: SyncHealthState;
   myBill: Bill | null;
   myKots: KOT[];
   openKots: KOT[];
   openBills: Bill[];
+  pendingTakeawayBills: Bill[];
   serviceRequests: ServiceRequest[];
   telemetry: DbTelemetry;
   newKotPulse: { count: number; timestamp: number };
+  newPendingTakeawayPulse: { count: number; timestamp: number };
   setMyBillId: (billId: string | null) => void;
   myBillId: string | null;
 }
@@ -42,7 +60,7 @@ interface PortalDataProviderProps {
 /**
  * Rule 4 — Zero useEffect Re-Subscription Loops:
  * Every onSnapshot subscription lives exclusively in this provider,
- * keyed ONLY on stable primitive dependencies [portal, myBillId],
+ * keyed ONLY on stable primitive dependencies,
  * and always invokes every returned unsubscribe() during cleanup.
  */
 export function PortalDataProvider({
@@ -50,12 +68,32 @@ export function PortalDataProvider({
   initialBillId = null,
   children,
 }: PortalDataProviderProps) {
-  const [cafe, setCafe] = useState<CafeDoc | null>(null);
+  const [rawCafe, setRawCafe] = useState<CafeDoc | null>(null);
+  const [cafePrivate, setCafePrivate] = useState<CafePrivateDoc | null>(null);
+  const [cafePrivateLoaded, setCafePrivateLoaded] = useState<boolean>(false);
+  const [staffAuthState, setStaffAuthState] = useState<StaffAuthSnapshot>(() => ({
+    ready: !IS_FIREBASE_LIVE,
+    isLive: IS_FIREBASE_LIVE,
+    isStaffAuthorized: !IS_FIREBASE_LIVE,
+    isAnonymous: false,
+    uid: IS_FIREBASE_LIVE ? null : 'local_preview_staff',
+    email: IS_FIREBASE_LIVE ? null : 'local-preview@brewos.local',
+  }));
+  const [guestUid, setGuestUid] = useState<string | null>(null);
+  const [online, setOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
+  const [snapshotMeta, setSnapshotMeta] = useState<{
+    fromCache: boolean;
+    hasPendingWrites: boolean;
+  }>({ fromCache: false, hasPendingWrites: false });
+
   const [myBillId, setMyBillId] = useState<string | null>(initialBillId);
   const [myBill, setMyBill] = useState<Bill | null>(null);
   const [myKots, setMyKots] = useState<KOT[]>([]);
   const [openKots, setOpenKots] = useState<KOT[]>([]);
   const [openBills, setOpenBills] = useState<Bill[]>([]);
+  const [pendingTakeawayBills, setPendingTakeawayBills] = useState<Bill[]>([]);
   const [serviceRequests, setServiceRequests] = useState<ServiceRequest[]>([]);
   const [telemetry, setTelemetry] = useState<DbTelemetry>(() =>
     getTelemetrySnapshot()
@@ -64,6 +102,28 @@ export function PortalDataProvider({
     count: 0,
     timestamp: 0,
   });
+  const [newPendingTakeawayPulse, setNewPendingTakeawayPulse] = useState<{
+    count: number;
+    timestamp: number;
+  }>({
+    count: 0,
+    timestamp: 0,
+  });
+
+  const migratedLegacyRef = useRef(false);
+
+  // Browser online/offline connectivity listener
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => setOnline(true);
+    const handleOffline = () => setOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // Telemetry listener (purely in-memory, zero Firestore reads)
   useEffect(() => {
@@ -71,15 +131,100 @@ export function PortalDataProvider({
     return () => unsub();
   }, []);
 
-  // Single-Document Cafe Catalog & Settings listener (1 read across entire app)
+  // Two-Tier Auth State Subscription (always fast, zero Firestore reads)
   useEffect(() => {
-    const unsubCafe = subscribeCafeDoc((doc) => {
-      setCafe(doc);
+    const unsub = subscribeStaffAuthState(setStaffAuthState);
+    return () => unsub();
+  }, []);
+
+  // Customer & Takeaway Portals: silently sign in anonymously (cached in IndexedDB)
+  useEffect(() => {
+    if (portal !== 'customer') return;
+    let active = true;
+    void ensureGuestAnonymousAuth().then((uid) => {
+      if (active) setGuestUid(uid);
     });
+    return () => {
+      active = false;
+    };
+  }, [portal]);
+
+  // Single-Document Public Cafe Catalog & Settings listener (1 read across entire app)
+  useEffect(() => {
+    const unsubCafe = subscribeCafeDoc(
+      (doc) => {
+        setRawCafe(doc);
+      },
+      (meta) => {
+        setSnapshotMeta(meta);
+      }
+    );
     return () => unsubCafe();
   }, []);
 
-  const isMyBillPaid = myBill?.status === 'PAID';
+  // Apply White-Label Brand Accent CSS variables whenever brandAccentColor updates
+  useEffect(() => {
+    applyBrandAccentCssVars(rawCafe?.settings?.brandAccentColor);
+  }, [rawCafe?.settings?.brandAccentColor]);
+
+  // Isolated Staff-Only Private Doc (`cafes/default_cafe_private`) — NEVER subscribed in Customer Portal
+  const canReadPrivate =
+    (portal === 'admin' || portal === 'order') && staffAuthState.isStaffAuthorized;
+
+  useEffect(() => {
+    if (!canReadPrivate) {
+      setCafePrivate(null);
+      setCafePrivateLoaded(false);
+      return;
+    }
+    const unsubPriv = subscribeCafePrivateDoc((priv) => {
+      setCafePrivate(priv);
+      setCafePrivateLoaded(true);
+    });
+    return () => unsubPriv();
+  }, [canReadPrivate]);
+
+  // Smooth one-time migration from legacy public doc -> cafes/default_cafe_private on first Admin open
+  useEffect(() => {
+    if (
+      portal !== 'admin' ||
+      !staffAuthState.isStaffAuthorized ||
+      !rawCafe ||
+      !cafePrivateLoaded ||
+      migratedLegacyRef.current
+    ) {
+      return;
+    }
+    migratedLegacyRef.current = true;
+    void migrateLegacyPrivateConfigIfNeeded(rawCafe, cafePrivate).catch((err) => {
+      console.warn('[BrewOS] Legacy private config migration skipped:', err);
+      migratedLegacyRef.current = false;
+    });
+  }, [portal, staffAuthState.isStaffAuthorized, rawCafe, cafePrivateLoaded, cafePrivate]);
+
+  // Merge private staffAuth & ownerWhatsappNumber cleanly for staff portals ONLY
+  const cafe = useMemo<CafeDoc | null>(() => {
+    if (!rawCafe) return null;
+    if (!canReadPrivate) return rawCafe;
+
+    const mergedStaffAuth = cafePrivate?.staffAuth ?? rawCafe.settings.staffAuth;
+    const mergedOwnerWa =
+      cafePrivate?.ownerWhatsappNumber !== undefined
+        ? cafePrivate.ownerWhatsappNumber
+        : rawCafe.settings.ownerWhatsappNumber || '';
+
+    return {
+      ...rawCafe,
+      settings: {
+        ...rawCafe.settings,
+        ...(mergedStaffAuth ? { staffAuth: mergedStaffAuth } : {}),
+        ownerWhatsappNumber: mergedOwnerWa,
+      },
+    };
+  }, [rawCafe, canReadPrivate, cafePrivate]);
+
+  const isMyBillOpen = myBill?.status === 'OPEN';
+  const staffAuthorized = staffAuthState.isStaffAuthorized;
 
   // Portal-Scoped Live Listeners (Strict Rule 2 & Rule 4)
   useEffect(() => {
@@ -89,15 +234,16 @@ export function PortalDataProvider({
       // Clear non-customer state when switching portals
       setOpenKots([]);
       setOpenBills([]);
+      setPendingTakeawayBills([]);
       setServiceRequests([]);
 
-      if (myBillId) {
+      if (myBillId && (!IS_FIREBASE_LIVE || guestUid)) {
         unsubs.push(
           subscribeBillById(myBillId, (bill) => {
             setMyBill(bill);
           })
         );
-      } else {
+      } else if (!myBillId) {
         setMyBill(null);
         setMyKots([]);
       }
@@ -105,63 +251,112 @@ export function PortalDataProvider({
       setMyBill(null);
       setMyKots([]);
       setOpenBills([]);
+      setPendingTakeawayBills([]);
       setServiceRequests([]);
 
-      unsubs.push(
-        subscribeOpenKots((kots, addedIds, isInitial) => {
-          setOpenKots(kots);
-          // Only trigger chime pulse for genuinely new KOTs after initial load
-          if (!isInitial && addedIds.length > 0) {
-            setNewKotPulse({ count: addedIds.length, timestamp: Date.now() });
-          }
-        })
-      );
+      if (staffAuthorized) {
+        unsubs.push(
+          subscribeOpenKots((kots, addedIds, isInitial) => {
+            setOpenKots(kots);
+            // Only trigger chime pulse for genuinely new KOTs after initial load
+            if (!isInitial && addedIds.length > 0) {
+              setNewKotPulse({ count: addedIds.length, timestamp: Date.now() });
+            }
+          })
+        );
+      } else {
+        setOpenKots([]);
+      }
     } else if (portal === 'admin') {
       setMyBill(null);
       setMyKots([]);
       setOpenKots([]);
 
-      unsubs.push(
-        subscribeOpenBills((bills) => {
-          setOpenBills(bills);
-        })
-      );
-      unsubs.push(
-        subscribeUnresolvedServiceRequests((reqs) => {
-          setServiceRequests(reqs);
-        })
-      );
+      if (staffAuthorized) {
+        unsubs.push(
+          subscribeOpenBills((bills, addedPendingIds, isInitial) => {
+            setOpenBills(bills.filter((b) => b.status === 'OPEN'));
+            setPendingTakeawayBills(
+              bills.filter((b) => b.status === 'PENDING_APPROVAL')
+            );
+            if (!isInitial && addedPendingIds.length > 0) {
+              setNewPendingTakeawayPulse({
+                count: addedPendingIds.length,
+                timestamp: Date.now(),
+              });
+            }
+          })
+        );
+        unsubs.push(
+          subscribeUnresolvedServiceRequests((reqs) => {
+            setServiceRequests(reqs);
+          })
+        );
+      } else {
+        setOpenBills([]);
+        setPendingTakeawayBills([]);
+        setServiceRequests([]);
+      }
     }
 
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [portal, myBillId]);
+  }, [portal, myBillId, guestUid, staffAuthorized]);
 
-  // Quota Optimization: Customer KOT listener unsubscribes automatically once bill is PAID
+  // Quota Optimization + Firestore Rules: Customer KOT listener only runs while bill status is OPEN,
+  // queried strictly by `where('guest_uid', '==', guestUid)` with client-side bill_id filtering.
   useEffect(() => {
-    if (portal !== 'customer' || !myBillId || isMyBillPaid) {
+    if (
+      portal !== 'customer' ||
+      !myBillId ||
+      !isMyBillOpen ||
+      (IS_FIREBASE_LIVE && !guestUid)
+    ) {
+      if (!isMyBillOpen && myBill?.status !== 'PAID') {
+        setMyKots([]);
+      }
       return;
     }
-    const unsubKots = subscribeKotsByBillId(myBillId, (kots) => {
-      setMyKots(kots);
-    });
+    const unsubKots = subscribeKotsByBillId(
+      myBillId,
+      (kots) => {
+        setMyKots(kots);
+      },
+      guestUid
+    );
     return () => {
       unsubKots();
     };
-  }, [portal, myBillId, isMyBillPaid]);
+  }, [portal, myBillId, isMyBillOpen, myBill?.status, guestUid]);
+
+  const syncHealth = useMemo<SyncHealthState>(
+    () => ({
+      online,
+      fromCache: snapshotMeta.fromCache,
+      hasPendingWrites: snapshotMeta.hasPendingWrites,
+    }),
+    [online, snapshotMeta.fromCache, snapshotMeta.hasPendingWrites]
+  );
 
   return (
     <PortalDataContext.Provider
       value={{
         cafe,
+        cafePrivate,
+        cafePrivateLoaded,
+        staffAuthState,
+        guestUid,
+        syncHealth,
         myBill,
         myKots,
         openKots,
         openBills,
+        pendingTakeawayBills,
         serviceRequests,
         telemetry,
         newKotPulse,
+        newPendingTakeawayPulse,
         setMyBillId,
         myBillId,
       }}

@@ -64,12 +64,12 @@ export function UpiQrCard({
             <QrCode className="w-4 h-4 text-[#9A4D1A] shrink-0" />
             <span>{heading}</span>
           </div>
-          <p className="text-[11px] text-[#6E6359] mt-0.5 truncate font-mono">
+          <p className="text-xs text-[#6E6359] mt-0.5 truncate font-mono">
             {upiId.trim()}
           </p>
         </div>
         <div className="text-right shrink-0">
-          <span className="block text-[10px] font-medium text-[#6E6359]">
+          <span className="block text-xs font-medium text-[#6E6359]">
             Exact Amount
           </span>
           <span className="font-mono text-base font-bold text-[#1C1613] tabular-nums">
@@ -106,10 +106,10 @@ export function UpiQrCard({
             } rounded-lg bg-[#F7F5F0] animate-pulse`}
           />
         )}
-        <p className="text-[11px] font-semibold text-[#1C1613] mt-2 text-center">
+        <p className="text-xs font-semibold text-[#1C1613] mt-2 text-center">
           {payeeName}
         </p>
-        <p className="text-[10px] text-[#6E6359] font-mono tabular-nums mt-0.5">
+        <p className="text-xs text-[#6E6359] font-mono tabular-nums mt-0.5">
           Bill {billId} · ₹{safeAmount.toFixed(2)}
         </p>
       </div>

@@ -1,4 +1,4 @@
-import { AuditLog, Bill, CafeSettings } from '../types/brewos';
+import { AuditLog, Bill, CafeSettings, ExpenseDoc } from '../types/brewos';
 import {
   formatINR,
   getLocalDateKey,
@@ -25,6 +25,12 @@ export interface ZReportSummary {
   cashInDrawer: number;
   upiReceived: number;
   cardReceived: number;
+  cashExpensesTotal: number;
+  upiExpensesTotal: number;
+  totalExpenses: number;
+  expectedNetCashInDrawer: number;
+  cashExpenses: ExpenseDoc[];
+  dayExpenses: ExpenseDoc[];
   voidedItemsCount: number;
   voidedValue: number;
 }
@@ -33,20 +39,40 @@ export function computeZReportSummary(
   dateKey: string,
   allPaidBills: Bill[],
   allAuditLogs: AuditLog[],
-  liveOpenBills: Bill[]
+  liveOpenBills: Bill[],
+  allExpenses: ExpenseDoc[] = []
 ): ZReportSummary {
   const todayKey = getLocalDateKey();
   const isToday = dateKey === todayKey;
 
   const dayPaidBills = allPaidBills.filter(
-    (b) => getLocalDateKey(b.paid_at || b.created_at) === dateKey
+    (b) =>
+      b.status === 'PAID' &&
+      getLocalDateKey(b.paid_at || b.created_at) === dateKey
   );
   const dayAuditLogs = allAuditLogs.filter(
-    (a) => getLocalDateKey(a.created_at) === dateKey
+    (a) =>
+      (!a.action || a.action === 'VOID_ITEM') &&
+      getLocalDateKey(a.created_at) === dateKey
   );
+  const activeOpenBills = liveOpenBills.filter((b) => b.status === 'OPEN');
   const dayOpenBills = isToday
-    ? liveOpenBills
-    : liveOpenBills.filter((b) => getLocalDateKey(b.created_at) === dateKey);
+    ? activeOpenBills
+    : activeOpenBills.filter((b) => getLocalDateKey(b.created_at) === dateKey);
+
+  const dayExpenses = allExpenses
+    .filter((e) => (e.date || getLocalDateKey(e.created_at)) === dateKey)
+    .sort((a, b) => b.created_at - a.created_at);
+  const cashExpenses = dayExpenses.filter((e) => e.payment_mode === 'Cash');
+  const cashExpensesTotal = roundMoney(
+    cashExpenses.reduce((sum, e) => sum + Math.max(0, Number(e.amount) || 0), 0)
+  );
+  const upiExpensesTotal = roundMoney(
+    dayExpenses
+      .filter((e) => e.payment_mode !== 'Cash')
+      .reduce((sum, e) => sum + Math.max(0, Number(e.amount) || 0), 0)
+  );
+  const totalExpenses = roundMoney(cashExpensesTotal + upiExpensesTotal);
 
   let dineInBillsCount = 0;
   let takeawayBillsCount = 0;
@@ -87,6 +113,8 @@ export function computeZReportSummary(
   const openBillsValue = roundMoney(
     dayOpenBills.reduce((sum, b) => sum + (b.total || 0), 0)
   );
+  const roundedCashSales = roundMoney(cashInDrawer);
+  const expectedNetCashInDrawer = roundMoney(roundedCashSales - cashExpensesTotal);
 
   return {
     dateKey,
@@ -103,9 +131,15 @@ export function computeZReportSummary(
     sgstTotal: roundMoney(sgstTotal),
     totalGst: roundMoney(cgstTotal + sgstTotal),
     grandTotalCollected: roundMoney(grandTotalCollected),
-    cashInDrawer: roundMoney(cashInDrawer),
+    cashInDrawer: roundedCashSales,
     upiReceived: roundMoney(upiReceived),
     cardReceived: roundMoney(cardReceived),
+    cashExpensesTotal,
+    upiExpensesTotal,
+    totalExpenses,
+    expectedNetCashInDrawer,
+    cashExpenses,
+    dayExpenses,
     voidedItemsCount: dayAuditLogs.length,
     voidedValue: roundMoney(voidedValue),
   };
@@ -152,14 +186,22 @@ export function buildZReportWhatsAppText(
     `• GST (CGST ${formatINR(summary.cgstTotal)} + SGST ${formatINR(summary.sgstTotal)}): ${formatINR(summary.totalGst)}`,
     `• *Grand Total Collected: ${formatINR(summary.grandTotalCollected)}*`,
     ``,
-    `💳 *Payment Reconciliation*`,
-    `• 💵 Cash in Drawer: *${formatINR(summary.cashInDrawer)}*`,
+    `💳 *Payment & Cash Drawer Reconciliation*`,
+    `• 💵 Cash Sales Collected: ${formatINR(summary.cashInDrawer)}`,
+    `• 🧾 Less: Petty Cash Paid Out: -${formatINR(summary.cashExpensesTotal)}`,
+    `• ✅ *Expected Net Cash in Drawer: ${formatINR(summary.expectedNetCashInDrawer)}*`,
     `• 📱 UPI Received: *${formatINR(summary.upiReceived)}*`,
     `• 💳 Card Received: *${formatINR(summary.cardReceived)}*`,
+    summary.upiExpensesTotal > 0
+      ? `• 📤 UPI / Other Expenses: ${formatINR(summary.upiExpensesTotal)}`
+      : '',
     ``,
     `🛡️ *Loss & Control Check*`,
     `• Voided Items: ${summary.voidedItemsCount} (${formatINR(summary.voidedValue)})`,
-  ];
+  ].filter((line, idx, arr) => {
+    if (line === '') return arr[idx + 1]?.startsWith('🛡️') || arr[idx + 1]?.startsWith('💳');
+    return true;
+  });
 
   if (summary.openBillsCount > 0) {
     lines.push(
@@ -220,10 +262,16 @@ export function buildZReportThermalText(
     eqDivider,
     row('GRAND TOTAL', `Rs.${summary.grandTotalCollected.toFixed(2)}`),
     eqDivider,
-    'PAYMENT RECONCILIATION',
-    row('Cash in Drawer', `Rs.${summary.cashInDrawer.toFixed(2)}`),
+    'PAYMENT & CASH RECONCILIATION',
+    row('Cash Sales Collected', `Rs.${summary.cashInDrawer.toFixed(2)}`),
+    row('Less: Petty Cash Paid Out', `-Rs.${summary.cashExpensesTotal.toFixed(2)}`),
+    row('EXPECTED NET CASH', `Rs.${summary.expectedNetCashInDrawer.toFixed(2)}`),
+    divider,
     row('UPI Received', `Rs.${summary.upiReceived.toFixed(2)}`),
     row('Card Received', `Rs.${summary.cardReceived.toFixed(2)}`),
+    summary.upiExpensesTotal > 0
+      ? row('UPI Expenses Logged', `Rs.${summary.upiExpensesTotal.toFixed(2)}`)
+      : '',
     divider,
     'LOSS & CONTROL',
     row('Voided Items', String(summary.voidedItemsCount)),

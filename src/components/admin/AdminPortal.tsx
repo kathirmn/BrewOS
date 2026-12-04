@@ -1,50 +1,104 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   BarChart3,
   BellRing,
   Check,
+  Clock,
   Droplets,
   FileSpreadsheet,
+  GitMerge,
   LayoutGrid,
   Lock,
+  LogOut,
+  MessageCircle,
   Minus,
   Package,
+  Phone,
   Plus,
   QrCode,
   Receipt,
   Search,
-  Shield,
+  Settings,
   ShoppingBag,
   UtensilsCrossed,
+  Wallet,
   X,
+  XCircle,
 } from 'lucide-react';
 import { usePortalData } from '../../context/PortalDataProvider';
-import { placeOrderAtomic, resolveServiceRequest } from '../../services/db';
-import { AdminRole, Bill, CartItem, MenuItem, OrderType } from '../../types/brewos';
-import { useScreenWakeLock } from '../../utils/audioAndWakeLock';
 import {
+  approvePendingTakeawayAtomic,
+  cancelTakeawayBillAtomic,
+  mergeBillsAtomic,
+  placeOrderAtomic,
+  resolveServiceRequest,
+  updateCafeDoc,
+} from '../../services/db';
+import { AdminRole, Bill, CartItem, MenuItem, OrderType } from '../../types/brewos';
+import {
+  playOrderChime,
+  unlockOrderAudio,
+  useScreenWakeLock,
+} from '../../utils/audioAndWakeLock';
+import {
+  buildTakeawayReadyWhatsAppUrl,
   calculateParcelCharge,
+  formatBillNumber,
   formatINR,
+  formatShortPickupBadge,
+  isOnlineTakeawayOrder,
   isTakeawayOrder,
   roundMoney,
+  sanitizeTelHref,
 } from '../../utils/billing';
 import {
   getEffectiveItemPricing,
   getResolvedCategories,
 } from '../../utils/menuSchedule';
+import {
+  clearRememberedDeviceSession,
+  saveRememberedDeviceSession,
+  validateRememberedDeviceSession,
+  verifyAdminPortalPin,
+  verifyOwnerOnlyPin,
+} from '../../utils/pinAuth';
+import { calculateGstTotals, resolveTaxConfig } from '../../utils/taxMath';
 import { DietaryMark } from '../shared/DietaryMark';
 import { ItemCustomizerSheet } from '../shared/ItemCustomizerSheet';
+import { PinGateModal } from '../shared/PinGateModal';
+import { StaffAuthScreen } from '../shared/StaffAuthScreen';
+import { SyncStatusBadge } from '../shared/SyncStatusBadge';
 import { BillDetailDrawer } from './BillDetailDrawer';
 import {
   AnalyticsCrmAuditTab,
   BillArchiveTab,
+  FloorAndQrTab,
   MenuManagerTab,
-  TablesSecurityQrTab,
+  SettingsSubTab,
+  SettingsTab,
 } from './OwnerTabs';
+import { PettyCashModal } from './PettyCashModal';
 import { ZReportModal } from './ZReportModal';
 
-type AdminTab = 'LIVE' | 'ARCHIVE' | 'MENU' | 'TABLES_QR' | 'ANALYTICS';
+type AdminTab = 'LIVE' | 'ARCHIVE' | 'MENU' | 'FLOOR_QR' | 'SETTINGS' | 'ANALYTICS';
+
+function formatDwellTime(oldestCreatedAt: number, now: number): string {
+  const mins = Math.max(0, Math.floor((now - oldestCreatedAt) / 60_000));
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
+}
+
+function formatGuestPreview(bills: Bill[]): string {
+  if (bills.length === 0) return '';
+  const first = bills[0].customer_name || 'Guest';
+  if (bills.length === 1) return first;
+  const shortFirst = first.split(' ')[0] || first;
+  return `${shortFirst} +${bills.length - 1}`;
+}
 
 interface AdminPortalProps {
   demoSwitcherHiddenByUrl: boolean;
@@ -55,23 +109,121 @@ export function AdminPortal({
   demoSwitcherHiddenByUrl,
   onUnlockDemoSwitcher,
 }: AdminPortalProps) {
-  const { cafe, openBills, serviceRequests, telemetry } = usePortalData();
+  const {
+    cafe,
+    cafePrivateLoaded,
+    staffAuthState,
+    syncHealth,
+    openBills,
+    pendingTakeawayBills,
+    newPendingTakeawayPulse,
+    serviceRequests,
+    telemetry,
+  } = usePortalData();
 
   // Keep Admin tablet awake mid-shift
   useScreenWakeLock(true);
 
+  // Device-remembered Role PIN Gate state
+  const [authReady, setAuthReady] = useState(false);
+  const [unlockedRole, setUnlockedRole] = useState<AdminRole | null>(null);
   const [role, setRole] = useState<AdminRole>('CASHIER');
-  const [activeTab, setActiveTab] = useState<AdminTab>('LIVE');
-  const [selectedBillId, setSelectedBillId] = useState<string | null>(null);
+  const [elevatedTempOwner, setElevatedTempOwner] = useState(false);
+  const lastAuthSigRef = useRef<string>('');
+  const lastPulseTsRef = useRef<number>(0);
 
-  // 4-Digit Owner PIN Gate Modal
+  const [activeTab, setActiveTab] = useState<AdminTab>('LIVE');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('GENERAL');
+  const [selectedBillId, setSelectedBillId] = useState<string | null>(null);
+  const [multiBillTableId, setMultiBillTableId] = useState<string | null>(null);
+  const [mergingTable, setMergingTable] = useState(false);
+
+  // Pending Online Takeaway actions & Store Status toggle
+  const [togglingOnlineTakeaway, setTogglingOnlineTakeaway] = useState(false);
+  const [busyPendingBillId, setBusyPendingBillId] = useState<string | null>(null);
+  const [rejectingBill, setRejectingBill] = useState<Bill | null>(null);
+  const [rejectReason, setRejectReason] = useState('Out of stock');
+
+  // Pure client-side 30s tick for live table dwell-time badges (0 Firestore reads)
+  const [floorNow, setFloorNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setFloorNow(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Silently unlock Web Audio on first tap inside Admin so pending takeaway chimes play cleanly
+  useEffect(() => {
+    const onFirstGesture = () => {
+      void unlockOrderAudio();
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { once: true });
+    return () => window.removeEventListener('pointerdown', onFirstGesture);
+  }, []);
+
+  // Play subtle alert chime when a genuinely new PENDING_APPROVAL online takeaway arrives
+  useEffect(() => {
+    if (
+      unlockedRole &&
+      newPendingTakeawayPulse.timestamp > 0 &&
+      newPendingTakeawayPulse.timestamp !== lastPulseTsRef.current
+    ) {
+      lastPulseTsRef.current = newPendingTakeawayPulse.timestamp;
+      playOrderChime(false);
+    }
+  }, [unlockedRole, newPendingTakeawayPulse]);
+
+  // Zero-read device PIN check + live instant revocation when staffAuth or authVersion changes
+  const authConfigSignature = cafe
+    ? JSON.stringify({
+        v: cafe.settings.staffAuth?.authVersion || 1,
+        o: cafe.settings.staffAuth?.ownerPinHash || '',
+        c: cafe.settings.staffAuth?.cashierPinHash || '',
+        lo: cafe.settings.ownerPin || '',
+        lc: cafe.settings.cashierPin || '',
+      })
+    : '';
+
+  useEffect(() => {
+    if (!cafe || !staffAuthState.isStaffAuthorized || !cafePrivateLoaded) return;
+    if (authConfigSignature === lastAuthSigRef.current && authReady) return;
+    const isConfigMutation = Boolean(lastAuthSigRef.current);
+    lastAuthSigRef.current = authConfigSignature;
+
+    let cancelled = false;
+    void validateRememberedDeviceSession('admin', cafe.settings).then((res) => {
+      if (cancelled) return;
+      if (res.valid && (res.role === 'OWNER' || res.role === 'CASHIER')) {
+        setUnlockedRole(res.role);
+        setRole(res.role);
+        if (isConfigMutation) setElevatedTempOwner(false);
+      } else if (isConfigMutation || !unlockedRole) {
+        setUnlockedRole(null);
+        setRole('CASHIER');
+        setElevatedTempOwner(false);
+        setActiveTab('LIVE');
+      }
+      setAuthReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cafe,
+    staffAuthState.isStaffAuthorized,
+    cafePrivateLoaded,
+    authConfigSignature,
+    authReady,
+    unlockedRole,
+  ]);
+
+  // Owner Elevation Modal (Cashier → Owner)
   const [showPinModal, setShowPinModal] = useState(false);
   const [pendingOwnerTab, setPendingOwnerTab] = useState<AdminTab | null>(null);
-  const [pinEntry, setPinEntry] = useState('');
-  const [pinError, setPinError] = useState('');
+  const [pendingSettingsSubTab, setPendingSettingsSubTab] = useState<SettingsSubTab | null>(null);
 
-  // Day-End Z-Report Modal (accessible to both Cashier & Owner)
+  // Day-End Z-Report & Petty Cash Modals (accessible to both Cashier & Owner)
   const [showZReport, setShowZReport] = useState(false);
+  const [showPettyCash, setShowPettyCash] = useState(false);
 
   // Manual Counter Order POS Drawer
   const [showCounterPos, setShowCounterPos] = useState(false);
@@ -87,37 +239,159 @@ export function AdminPortal({
   const [posCustomItem, setPosCustomItem] = useState<MenuItem | null>(null);
   const [submittingPos, setSubmittingPos] = useState(false);
 
-  const requestOwnerAccess = (targetTab?: AdminTab) => {
+  // Escape dismisses local Admin modals/drawers when child modals aren't handling it
+  useEffect(() => {
+    if (
+      (!showCounterPos && !multiBillTableId && !rejectingBill) ||
+      showPinModal ||
+      Boolean(posCustomItem) ||
+      Boolean(selectedBillId) ||
+      showZReport ||
+      showPettyCash
+    ) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (rejectingBill) setRejectingBill(null);
+      else if (multiBillTableId) setMultiBillTableId(null);
+      else if (showCounterPos) setShowCounterPos(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    showPinModal,
+    showCounterPos,
+    multiBillTableId,
+    rejectingBill,
+    posCustomItem,
+    selectedBillId,
+    showZReport,
+    showPettyCash,
+  ]);
+
+  const handlePrimaryAdminUnlock = async (
+    pin: string,
+    remember: boolean
+  ): Promise<string | null> => {
+    const res = await verifyAdminPortalPin(pin, cafe?.settings);
+    if (!res.matched || !res.role) {
+      return 'Incorrect Cashier or Owner PIN.';
+    }
+    if (remember) {
+      saveRememberedDeviceSession('admin', {
+        role: res.role,
+        pinHash: res.pinHash,
+        authVersion: res.authVersion,
+      });
+    } else {
+      clearRememberedDeviceSession('admin');
+    }
+    setUnlockedRole(res.role);
+    setRole(res.role);
+    setElevatedTempOwner(false);
+    return null;
+  };
+
+  const handleLockDevice = () => {
+    clearRememberedDeviceSession('admin');
+    setUnlockedRole(null);
+    setRole('CASHIER');
+    setElevatedTempOwner(false);
+    setActiveTab('LIVE');
+    setSelectedBillId(null);
+    setShowPinModal(false);
+  };
+
+  const requestOwnerAccess = (
+    targetTab?: AdminTab,
+    targetSettingsSubTab?: SettingsSubTab
+  ) => {
     if (role === 'OWNER') {
+      if (targetSettingsSubTab) setSettingsSubTab(targetSettingsSubTab);
       if (targetTab) setActiveTab(targetTab);
       return;
     }
     setPendingOwnerTab(targetTab ?? null);
-    setPinEntry('');
-    setPinError('');
+    setPendingSettingsSubTab(targetSettingsSubTab ?? null);
     setShowPinModal(true);
   };
 
-  const handlePinSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const expected = cafe?.settings.ownerPin || '1234';
-    if (pinEntry.trim() === expected) {
-      setRole('OWNER');
-      setShowPinModal(false);
-      if (pendingOwnerTab) {
-        setActiveTab(pendingOwnerTab);
-      }
-      setPendingOwnerTab(null);
-      setPinEntry('');
-      setPinError('');
-    } else {
-      setPinError('Incorrect 4-digit Owner PIN.');
+  const handleOwnerElevationVerify = async (
+    pin: string,
+    remember: boolean
+  ): Promise<string | null> => {
+    const res = await verifyOwnerOnlyPin(pin, cafe?.settings);
+    if (!res.matched) {
+      return 'Incorrect Owner PIN.';
     }
+    if (remember) {
+      saveRememberedDeviceSession('admin', {
+        role: 'OWNER',
+        pinHash: res.pinHash,
+        authVersion: res.authVersion,
+      });
+      setUnlockedRole('OWNER');
+      setElevatedTempOwner(false);
+    } else {
+      setElevatedTempOwner(true);
+    }
+    setRole('OWNER');
+    setShowPinModal(false);
+    if (pendingSettingsSubTab) {
+      setSettingsSubTab(pendingSettingsSubTab);
+    }
+    if (pendingOwnerTab) {
+      setActiveTab(pendingOwnerTab);
+    }
+    setPendingOwnerTab(null);
+    setPendingSettingsSubTab(null);
+    return null;
   };
 
   const handleSwitchToCashier = () => {
     setRole('CASHIER');
+    setElevatedTempOwner(false);
     setActiveTab('LIVE');
+  };
+
+  const handleToggleOnlineTakeaway = async () => {
+    if (!cafe || togglingOnlineTakeaway) return;
+    setTogglingOnlineTakeaway(true);
+    try {
+      const nextEnabled = cafe.settings.onlineTakeawayEnabled === false;
+      await updateCafeDoc({
+        settings: {
+          ...cafe.settings,
+          onlineTakeawayEnabled: nextEnabled,
+        },
+      });
+    } finally {
+      setTogglingOnlineTakeaway(false);
+    }
+  };
+
+  const handleApprovePendingTakeaway = async (bill: Bill) => {
+    setBusyPendingBillId(bill.bill_id);
+    try {
+      await approvePendingTakeawayAtomic(bill);
+    } finally {
+      setBusyPendingBillId(null);
+    }
+  };
+
+  const handleConfirmRejectPending = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectingBill) return;
+    const reason = rejectReason.trim() || 'Declined by cafe';
+    setBusyPendingBillId(rejectingBill.bill_id);
+    try {
+      await cancelTakeawayBillAtomic(rejectingBill, reason, role);
+      setRejectingBill(null);
+      setRejectReason('Out of stock');
+    } finally {
+      setBusyPendingBillId(null);
+    }
   };
 
   // Separate active OPEN Takeaway/Parcel bills from Dine-In table bills
@@ -129,7 +403,7 @@ export function AdminPortal({
     [openBills]
   );
 
-  // Group OPEN Dine-In bills cleanly by Table Card
+  // Unified floor tiles for every configured table (plus any ad-hoc table with open bills)
   const groupedTableCards = useMemo(() => {
     const map = new Map<string, Bill[]>();
     for (const b of openBills) {
@@ -143,22 +417,71 @@ export function AdminPortal({
       ? cafe.tables.map((t) => t.id)
       : Array.from(map.keys());
 
-    // Include any extra table IDs that have open bills
     for (const id of map.keys()) {
       if (!orderedTableIds.includes(id)) orderedTableIds.push(id);
     }
 
     return orderedTableIds.map((id) => {
-      const bills = map.get(id) || [];
+      const bills = (map.get(id) || []).sort((a, b) => a.created_at - b.created_at);
       const total = bills.reduce((sum, b) => sum + b.total, 0);
-      const label =
-        cafe?.tables.find((t) => t.id === id)?.label || `Table ${id}`;
-      return { id, label, bills, total };
+      const oldestCreatedAt = bills.length > 0 ? bills[0].created_at : null;
+      const meta = cafe?.tables.find((t) => t.id === id);
+      const label = meta?.label || `Table ${id}`;
+      const seats = meta?.seats || 4;
+      const zone = meta?.zone?.trim() || '';
+      return { id, label, seats, zone, bills, total, oldestCreatedAt };
     });
   }, [openBills, cafe]);
 
-  const activeTables = groupedTableCards.filter((t) => t.bills.length > 0);
-  const emptyTables = groupedTableCards.filter((t) => t.bills.length === 0);
+  // Subtle optional zone grouping (only shown when at least one table has a zone assigned)
+  const floorZoneGroups = useMemo(() => {
+    const hasAnyZone = groupedTableCards.some((t) => t.zone.length > 0);
+    if (!hasAnyZone) {
+      return [{ zoneName: '', tables: groupedTableCards }];
+    }
+    const order: string[] = [];
+    const byZone = new Map<string, typeof groupedTableCards>();
+    for (const t of groupedTableCards) {
+      const key = t.zone || 'Main Floor';
+      if (!byZone.has(key)) {
+        order.push(key);
+        byZone.set(key, []);
+      }
+      byZone.get(key)!.push(t);
+    }
+    return order.map((zoneName) => ({
+      zoneName,
+      tables: byZone.get(zoneName)!,
+    }));
+  }, [groupedTableCards]);
+
+  const occupiedCount = groupedTableCards.filter((t) => t.bills.length > 0).length;
+
+  const multiBillTable = useMemo(
+    () => groupedTableCards.find((t) => t.id === multiBillTableId) || null,
+    [groupedTableCards, multiBillTableId]
+  );
+
+  // Auto-close multi-bill modal if bills drop below 1 (e.g. settled elsewhere)
+  useEffect(() => {
+    if (multiBillTableId && (!multiBillTable || multiBillTable.bills.length === 0)) {
+      setMultiBillTableId(null);
+    }
+  }, [multiBillTableId, multiBillTable]);
+
+  const handleMergeAllOnTable = async (tableBills: Bill[]) => {
+    if (tableBills.length < 2) return;
+    setMergingTable(true);
+    try {
+      const sorted = [...tableBills].sort((a, b) => a.created_at - b.created_at);
+      const [primary, ...secondary] = sorted;
+      const merged = await mergeBillsAtomic(primary, secondary);
+      setMultiBillTableId(null);
+      setSelectedBillId(merged.bill_id);
+    } finally {
+      setMergingTable(false);
+    }
+  };
 
   const selectedBill = useMemo(
     () => openBills.find((b) => b.bill_id === selectedBillId) || null,
@@ -285,10 +608,28 @@ export function AdminPortal({
     );
   }, [posOrderType, cafe, posCart, posWaiveParcel, posSelectedExistingBill]);
 
-  const posTotal = useMemo(
-    () => roundMoney((posItemsSubtotal + posParcelCharge) * 1.05),
-    [posItemsSubtotal, posParcelCharge]
+  const posTaxConfig = useMemo(
+    () => resolveTaxConfig(cafe?.settings),
+    [cafe?.settings]
   );
+
+  const posTaxSummary = useMemo(
+    () =>
+      calculateGstTotals(
+        posCart.map((c) => ({
+          unit_price: c.unitPrice,
+          quantity: c.quantity,
+          taxExempt: Boolean(c.menuItem.taxExempt),
+        })),
+        'NONE',
+        0,
+        posParcelCharge,
+        posTaxConfig
+      ),
+    [posCart, posParcelCharge, posTaxConfig]
+  );
+
+  const posTotal = posTaxSummary.total;
 
   const handleSubmitCounterPos = async () => {
     if (posCart.length === 0 || !cafe) return;
@@ -319,11 +660,45 @@ export function AdminPortal({
     }
   };
 
-  if (!cafe) {
+  // Tier 1: Real Firebase Staff Device Authorization
+  if (!staffAuthState.ready) {
     return (
       <div className="min-h-[80vh] flex items-center justify-center bg-[#F7F5F0]">
-        <div className="w-8 h-8 rounded-full border-2 border-[#9A4D1A] border-t-transparent animate-spin" />
+        <div className="w-8 h-8 rounded-full border-2 border-brand-accent border-t-transparent animate-spin" />
       </div>
+    );
+  }
+
+  if (!staffAuthState.isStaffAuthorized) {
+    return (
+      <StaffAuthScreen
+        portalLabel="Admin POS"
+        cafeName={cafe?.settings.cafeName}
+        theme="light"
+      />
+    );
+  }
+
+  if (!cafe || !cafePrivateLoaded || !authReady) {
+    return (
+      <div className="min-h-[80vh] flex items-center justify-center bg-[#F7F5F0]">
+        <div className="w-8 h-8 rounded-full border-2 border-brand-accent border-t-transparent animate-spin" />
+      </div>
+    );
+  }
+
+  // Tier 2: Full-Screen Admin POS Role PIN Lock Gate (Cashier or Owner PIN)
+  if (!unlockedRole) {
+    return (
+      <PinGateModal
+        variant="screen"
+        theme="light"
+        cafeName={cafe.settings.cafeName}
+        title="Admin POS Access"
+        subtitle="Enter your Cashier or Owner numeric PIN to open Counter POS."
+        defaultRemember={true}
+        onVerify={handlePrimaryAdminUnlock}
+      />
     );
   }
 
@@ -352,9 +727,15 @@ export function AdminPortal({
       ownerOnly: true,
     },
     {
-      id: 'TABLES_QR',
-      label: 'Tables & QR',
+      id: 'FLOOR_QR',
+      label: 'Floor & QR',
       icon: <QrCode className="w-4 h-4" />,
+      ownerOnly: true,
+    },
+    {
+      id: 'SETTINGS',
+      label: 'Settings',
+      icon: <Settings className="w-4 h-4" />,
       ownerOnly: true,
     },
     {
@@ -377,34 +758,58 @@ export function AdminPortal({
               {cafe.settings.cafeName}
             </h1>
             <p className="text-xs text-[#6E6359]">Billing &amp; Operations</p>
+            <div className="mt-2">
+              <SyncStatusBadge syncHealth={syncHealth} theme="light" compact />
+            </div>
           </div>
 
-          {/* Role Switcher */}
-          <div className="lg:mt-3 inline-flex items-center gap-1 p-1 rounded-xl bg-[#F3EFE8] border border-[#E7E2D8]">
+          {/* Role Switcher + Mobile Lock Button */}
+          <div className="lg:mt-3 flex items-center gap-1.5">
+            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F3EFE8] border border-[#E7E2D8]">
+              <button
+                type="button"
+                onClick={handleSwitchToCashier}
+                className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  role === 'CASHIER'
+                    ? 'bg-white text-[#1C1613] shadow-xs'
+                    : 'text-[#6E6359]'
+                }`}
+              >
+                Cashier
+              </button>
+              <button
+                type="button"
+                onClick={() => requestOwnerAccess()}
+                className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors ${
+                  role === 'OWNER'
+                    ? 'bg-[#1C1613] text-white shadow-xs'
+                    : 'text-[#6E6359]'
+                }`}
+              >
+                {role === 'CASHIER' && <Lock className="w-3 h-3" />}
+                <span>Owner</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={handleLockDevice}
+              title="Lock / Switch Device"
+              aria-label="Lock or switch device"
+              className="lg:hidden min-h-[44px] min-w-[44px] rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-[#6E6359] flex items-center justify-center shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+          {elevatedTempOwner && role === 'OWNER' && (
             <button
               type="button"
               onClick={handleSwitchToCashier}
-              className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors ${
-                role === 'CASHIER'
-                  ? 'bg-white text-[#1C1613] shadow-xs'
-                  : 'text-[#6E6359]'
-              }`}
+              className="mt-2 w-full min-h-[38px] px-3 rounded-xl bg-[#FAF3EC] border border-[#EBD8C3] text-xs font-bold text-[#9A4D1A] flex items-center justify-center gap-1.5"
             >
-              Cashier
+              <Lock className="w-3.5 h-3.5" />
+              <span>Lock Owner (Back to Cashier)</span>
             </button>
-            <button
-              type="button"
-              onClick={() => requestOwnerAccess()}
-              className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors ${
-                role === 'OWNER'
-                  ? 'bg-[#1C1613] text-white shadow-xs'
-                  : 'text-[#6E6359]'
-              }`}
-            >
-              {role === 'CASHIER' && <Lock className="w-3 h-3" />}
-              <span>Owner</span>
-            </button>
-          </div>
+          )}
         </div>
 
         {/* Navigation Links */}
@@ -445,17 +850,27 @@ export function AdminPortal({
           </button>
         </nav>
 
-        {/* Subtle Quota Health Footer inside Sidebar */}
-        <div className="hidden lg:block mt-auto p-4 border-t border-[#EAE4D9] text-[11px] text-[#6E6359] space-y-1">
-          <div className="flex items-center justify-between">
-            <span>Sync Mode</span>
-            <span className="font-semibold text-[#1C1613]">
-              {telemetry.mode === 'FIRESTORE_LIVE' ? 'Firestore Live' : 'Local Preview'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between font-mono tabular-nums">
-            <span>Session Reads</span>
-            <span className="text-[#15803D] font-semibold">{telemetry.sessionReads}</span>
+        {/* Lock Device & Subtle Quota Health Footer inside Sidebar */}
+        <div className="hidden lg:block mt-auto p-4 border-t border-[#EAE4D9] text-xs text-[#6E6359] space-y-3">
+          <button
+            type="button"
+            onClick={handleLockDevice}
+            className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D0C3] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-[#1C1613] text-xs font-semibold flex items-center justify-center gap-2"
+          >
+            <LogOut className="w-3.5 h-3.5 text-[#9A4D1A]" />
+            <span>Lock / Switch Device</span>
+          </button>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span>Sync Mode</span>
+              <span className="font-semibold text-[#1C1613]">
+                {telemetry.mode === 'FIRESTORE_LIVE' ? 'Firestore Live' : 'Local Preview'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between font-mono tabular-nums">
+              <span>Session Reads</span>
+              <span className="text-[#15803D] font-semibold">{telemetry.sessionReads}</span>
+            </div>
           </div>
         </div>
       </aside>
@@ -478,10 +893,40 @@ export function AdminPortal({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  disabled={togglingOnlineTakeaway}
+                  onClick={() => void handleToggleOnlineTakeaway()}
+                  className={`min-h-[46px] px-3.5 rounded-xl border text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-colors ${
+                    cafe.settings.onlineTakeawayEnabled === false
+                      ? 'bg-[#FFFBEB] border-amber-300 text-[#92400E] hover:bg-amber-100'
+                      : 'bg-[#ECFDF5] border-emerald-300 text-[#15803D] hover:bg-emerald-100'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      cafe.settings.onlineTakeawayEnabled === false
+                        ? 'bg-[#D97706]'
+                        : 'bg-[#15803D]'
+                    }`}
+                  />
+                  <span>
+                    Online Takeaways:{' '}
+                    {cafe.settings.onlineTakeawayEnabled === false ? 'Paused' : 'Open'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPettyCash(true)}
+                  className="min-h-[46px] px-3.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-[#1C1613] text-xs font-bold flex items-center gap-2 whitespace-nowrap"
+                >
+                  <Wallet className="w-4 h-4 text-brand-accent" />
+                  <span>Petty Cash</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowZReport(true)}
                   className="min-h-[46px] px-3.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-[#1C1613] text-xs font-bold flex items-center gap-2 whitespace-nowrap"
                 >
-                  <FileSpreadsheet className="w-4 h-4 text-[#9A4D1A]" />
+                  <FileSpreadsheet className="w-4 h-4 text-brand-accent" />
                   <span>Day-End Z-Report</span>
                 </button>
                 <button
@@ -495,13 +940,129 @@ export function AdminPortal({
                 <button
                   type="button"
                   onClick={() => openCounterDrawer('DINE_IN')}
-                  className="min-h-[46px] px-4 rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap"
+                  className="min-h-[46px] px-4 rounded-xl bg-brand-accent text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap"
                 >
                   <Plus className="w-4 h-4" />
                   <span>Manual Counter Order</span>
                 </button>
               </div>
             </div>
+
+            {/* Pending Online Takeaways Approval Queue */}
+            {pendingTakeawayBills.length > 0 && (
+              <section className="rounded-2xl border-2 border-amber-300 bg-[#FFFBEB] p-4 space-y-3 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[#92400E] flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0" />
+                    <span>
+                      Pending Online Takeaways ({pendingTakeawayBills.length}) — Confirmation Needed
+                    </span>
+                  </h3>
+                  <span className="text-xs font-medium text-[#92400E]">
+                    Verify phone &amp; dispatch to Kitchen/Bar
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {pendingTakeawayBills.map((bill) => {
+                    const activeItems = bill.items.filter((i) => !i.voided);
+                    const telHref = sanitizeTelHref(bill.customer_phone);
+                    const isBusy = busyPendingBillId === bill.bill_id;
+                    return (
+                      <div
+                        key={bill.bill_id}
+                        className="bg-white rounded-2xl border border-amber-200 p-4 space-y-3 shadow-2xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#9A4D1A] text-white text-[11px] font-bold">
+                                ONLINE
+                              </span>
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#6D28D9] text-white font-mono text-xs font-bold tabular-nums whitespace-nowrap">
+                                {`TOKEN ${bill.token_number || ''}`.trim()}
+                              </span>
+                              {bill.pickup_time_label && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#FAF3EC] border border-[#EBD8C3] text-[11px] font-bold text-[#9A4D1A] whitespace-nowrap">
+                                  {bill.pickup_time_label}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-sm font-bold text-[#1C1613] truncate">
+                              {bill.customer_name}
+                            </p>
+                            {telHref ? (
+                              <a
+                                href={telHref}
+                                className="inline-flex items-center gap-1 text-xs font-mono font-semibold text-[#0369A1] hover:underline"
+                              >
+                                <Phone className="w-3 h-3" />
+                                <span>{bill.customer_phone}</span>
+                              </a>
+                            ) : (
+                              <p className="text-xs text-[#6E6359] font-mono">
+                                {bill.customer_phone || 'No phone'}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <span className="block font-mono text-base font-bold text-[#1C1613] tabular-nums">
+                              {formatINR(bill.total)}
+                            </span>
+                            <span className="text-[11px] font-mono text-[#6E6359] tabular-nums">
+                              {formatBillNumber(bill)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <ul className="pt-2 border-t border-[#F0EBE2] space-y-1 text-xs text-[#1C1613]">
+                          {activeItems.map((it) => (
+                            <li key={it.uid} className="flex justify-between gap-2">
+                              <span className="truncate">
+                                <span className="font-mono font-bold mr-1 text-[#6E6359]">
+                                  {it.quantity}×
+                                </span>
+                                {it.name}
+                              </span>
+                              <span className="font-mono text-[#6E6359] tabular-nums shrink-0">
+                                {formatINR(it.unit_price * it.quantity)}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+
+                        <div className="grid grid-cols-12 gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleApprovePendingTakeaway(bill)}
+                            className="col-span-8 min-h-[44px] px-3 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-45 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                          >
+                            <Check className="w-4 h-4 shrink-0" />
+                            <span>
+                              {isBusy ? 'Sending...' : 'Accept & Send to Kitchen'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setRejectReason('Out of stock');
+                              setRejectingBill(bill);
+                            }}
+                            className="col-span-4 min-h-[44px] px-2 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 disabled:opacity-45 text-[#B91C1C] text-xs font-bold flex items-center justify-center gap-1"
+                          >
+                            <XCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>Reject</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
 
             {/* Live Service Request Alerts */}
             {serviceRequests.length > 0 && (
@@ -550,7 +1111,7 @@ export function AdminPortal({
                         <button
                           type="button"
                           onClick={() => void resolveServiceRequest(req.req_id)}
-                          className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1613] hover:bg-[#322721] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                          className="min-h-[44px] px-3.5 rounded-xl bg-[#1C1613] hover:bg-[#322721] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
                         >
                           <Check className="w-3.5 h-3.5" />
                           <span>Dismiss</span>
@@ -573,7 +1134,7 @@ export function AdminPortal({
                   <button
                     type="button"
                     onClick={() => openCounterDrawer('TAKEAWAY')}
-                    className="text-xs font-bold text-[#6D28D9] hover:underline"
+                    className="min-h-[44px] px-2 text-xs font-bold text-[#6D28D9] hover:underline"
                   >
                     + New Parcel
                   </button>
@@ -584,116 +1145,192 @@ export function AdminPortal({
                     const itemCount = bill.items
                       .filter((i) => !i.voided)
                       .reduce((s, i) => s + i.quantity, 0);
+                    const isOnline = isOnlineTakeawayOrder(bill);
+                    const waReadyUrl =
+                      bill.customer_phone && bill.customer_phone.replace(/\D/g, '').length >= 10
+                        ? buildTakeawayReadyWhatsAppUrl(bill, cafe.settings)
+                        : null;
                     return (
-                      <button
+                      <div
                         key={bill.bill_id}
-                        type="button"
-                        onClick={() => setSelectedBillId(bill.bill_id)}
-                        className="bg-white rounded-2xl border border-[#DDD6FE] hover:border-[#6D28D9] p-4 text-left flex items-center justify-between gap-3 transition-colors shadow-xs"
+                        className="bg-white rounded-2xl border border-[#DDD6FE] hover:border-[#6D28D9] p-4 flex flex-col justify-between gap-3 transition-colors shadow-xs"
                       >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-2">
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#6D28D9] text-white font-mono text-xs font-bold tabular-nums">
-                              {bill.token_number || 'PARCEL'}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBillId(bill.bill_id)}
+                          className="text-left flex items-start justify-between gap-3 w-full"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {isOnline && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#9A4D1A] text-white text-[10px] font-bold">
+                                  ONLINE
+                                </span>
+                              )}
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#6D28D9] text-white font-mono text-xs font-bold tabular-nums whitespace-nowrap">
+                                {`PARCEL ${bill.token_number || ''}`.trim()}
+                              </span>
+                              {bill.pickup_time_label && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#FAF3EC] border border-[#EBD8C3] text-[10px] font-bold text-[#9A4D1A] whitespace-nowrap">
+                                  {formatShortPickupBadge(bill.pickup_time_label)}
+                                </span>
+                              )}
+                              <span className="text-xs text-[#6E6359] font-mono tabular-nums whitespace-nowrap">
+                                {formatBillNumber(bill)}
+                              </span>
+                            </div>
+                            <p className="text-sm font-bold text-[#1C1613] truncate">
+                              {bill.customer_name}
+                            </p>
+                            <p className="text-xs text-[#6E6359] tabular-nums">
+                              {itemCount} {itemCount === 1 ? 'item' : 'items'}
+                              {(bill.parcel_charge || 0) > 0
+                                ? ` · Parcel ${formatINR(bill.parcel_charge || 0)}`
+                                : ''}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <span className="block font-mono text-base font-bold text-[#1C1613] tabular-nums">
+                              {formatINR(bill.total)}
                             </span>
-                            <span className="text-xs text-[#6E6359] font-mono">
-                              {bill.bill_id}
+                            <span className="text-xs font-semibold text-[#6D28D9]">
+                              Settle →
                             </span>
                           </div>
-                          <p className="text-sm font-bold text-[#1C1613] truncate">
-                            {bill.customer_name}
-                          </p>
-                          <p className="text-xs text-[#6E6359] tabular-nums">
-                            {itemCount} {itemCount === 1 ? 'item' : 'items'}
-                            {(bill.parcel_charge || 0) > 0
-                              ? ` · Parcel ${formatINR(bill.parcel_charge || 0)}`
-                              : ''}
-                          </p>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <span className="block font-mono text-base font-bold text-[#1C1613] tabular-nums">
-                            {formatINR(bill.total)}
-                          </span>
-                          <span className="text-[11px] font-semibold text-[#6D28D9]">
-                            Settle →
-                          </span>
-                        </div>
-                      </button>
+                        </button>
+
+                        {waReadyUrl && (
+                          <a
+                            href={waReadyUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[40px] px-3 rounded-xl border border-emerald-300 bg-[#ECFDF5] hover:bg-emerald-100 text-[#15803D] text-xs font-bold flex items-center justify-center gap-1.5"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>WhatsApp: Order Ready</span>
+                          </a>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
               </section>
             )}
 
-            {/* Active Occupied Table Cards */}
-            <section className="space-y-3">
-              <h3 className="text-sm font-bold text-[#1C1613]">
-                Active Tables ({activeTables.length})
-              </h3>
-
-              {activeTables.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-[#E7E2D8] p-10 text-center space-y-2">
-                  <p className="text-base font-bold text-[#1C1613]">
-                    No open dine-in bills right now
-                  </p>
+            {/* Unified Color-Coded Visual Floor Grid */}
+            <section className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-[#1C1613]">
+                    Floor Plan ({occupiedCount} of {groupedTableCards.length} occupied)
+                  </h3>
                   <p className="text-xs text-[#6E6359]">
-                    Orders placed via Table QR, Staff KDS, or Manual Counter POS appear
-                    here automatically.
+                    Tap an occupied table to settle or merge · Tap an available table to start an order
                   </p>
                 </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-                  {activeTables.map((table) => (
-                    <div
-                      key={table.id}
-                      className="bg-white rounded-2xl border border-[#E7E2D8] overflow-hidden"
-                    >
-                      <div className="px-4 py-3.5 bg-[#FAF8F4] border-b border-[#EAE4D9] flex items-center justify-between gap-2">
-                        <div>
-                          <h4 className="text-base font-bold text-[#1C1613]">
-                            {table.label}
-                          </h4>
-                          <p className="text-xs text-[#6E6359] tabular-nums">
-                            {table.bills.length}{' '}
-                            {table.bills.length === 1 ? 'Active Bill' : 'Active Bills'}
-                          </p>
-                        </div>
-                        <span className="font-mono text-lg font-bold text-[#9A4D1A] tabular-nums">
-                          {formatINR(table.total)}
-                        </span>
-                      </div>
+                <div className="flex items-center gap-4 text-xs text-[#6E6359]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[#FFF3E0] border border-[#E5A967]" />
+                    <span>Occupied</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-white border border-[#D8D0C3]" />
+                    <span>Available</span>
+                  </span>
+                </div>
+              </div>
 
-                      <div className="divide-y divide-[#F0EBE2]">
-                        {table.bills.map((bill) => {
-                          const itemCount = bill.items
-                            .filter((i) => !i.voided)
-                            .reduce((s, i) => s + i.quantity, 0);
+              <div className="space-y-5">
+                {floorZoneGroups.map((group) => {
+                  const zoneOccupied = group.tables.filter((t) => t.bills.length > 0).length;
+                  return (
+                    <div key={group.zoneName || 'ALL'} className="space-y-2.5">
+                      {group.zoneName && (
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-[#6E6359]">
+                            {group.zoneName}
+                          </h4>
+                          <span className="text-xs font-mono text-[#6E6359] tabular-nums">
+                            {zoneOccupied}/{group.tables.length} occupied
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
+                        {group.tables.map((table) => {
+                          const isOccupied = table.bills.length > 0;
+                          if (!isOccupied) {
+                            return (
+                              <button
+                                key={table.id}
+                                type="button"
+                                onClick={() => openCounterDrawer('DINE_IN', table.id)}
+                                className="min-h-[124px] rounded-2xl bg-white border border-[#E7E2D8] hover:border-[#9A4D1A] p-4 text-left flex flex-col justify-between transition-colors group"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <span className="block font-display text-xl font-bold text-[#1C1613] leading-none">
+                                      {table.id}
+                                    </span>
+                                    <span className="block text-xs text-[#6E6359] mt-1">
+                                      Available · {table.seats} seats
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="pt-3 border-t border-[#F3EFE8] flex items-center justify-between text-xs font-semibold text-[#6E6359] group-hover:text-[#9A4D1A]">
+                                  <span>Start bill</span>
+                                  <span className="whitespace-nowrap">+ Order</span>
+                                </div>
+                              </button>
+                            );
+                          }
+
+                          const dwellLabel = table.oldestCreatedAt
+                            ? formatDwellTime(table.oldestCreatedAt, floorNow)
+                            : '0m';
+
                           return (
                             <button
-                              key={bill.bill_id}
+                              key={table.id}
                               type="button"
-                              onClick={() => setSelectedBillId(bill.bill_id)}
-                              className="w-full min-h-[60px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F4] transition-colors"
+                              onClick={() => {
+                                if (table.bills.length === 1) {
+                                  setSelectedBillId(table.bills[0].bill_id);
+                                } else {
+                                  setMultiBillTableId(table.id);
+                                }
+                              }}
+                              className="min-h-[124px] rounded-2xl bg-[#FFF9F2] border border-[#E5A967] hover:border-[#9A4D1A] p-4 text-left flex flex-col justify-between transition-colors shadow-xs"
                             >
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold text-[#1C1613] truncate">
-                                  {bill.customer_name}
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-display text-xl font-bold text-[#1C1613] leading-none">
+                                  {table.id}
+                                </span>
+                                <span className="inline-flex items-center gap-1 text-xs font-mono font-bold text-[#9A4D1A] tabular-nums whitespace-nowrap">
+                                  <Clock className="w-3.5 h-3.5" />
+                                  {dwellLabel}
+                                </span>
+                              </div>
+
+                              <div className="my-2 min-w-0">
+                                <p className="text-xs font-semibold text-[#1C1613] truncate">
+                                  {formatGuestPreview(table.bills)}
                                 </p>
-                                <p className="text-xs text-[#6E6359] font-mono truncate">
-                                  {bill.bill_id} · {itemCount} items ·{' '}
-                                  {bill.source === 'QR'
-                                    ? 'QR'
-                                    : bill.source === 'ORDER_PORTAL'
-                                    ? 'Staff'
-                                    : 'Counter'}
+                                <p className="text-xs text-[#6E6359] tabular-nums mt-0.5">
+                                  {table.bills.length}{' '}
+                                  {table.bills.length === 1 ? 'Bill' : 'Bills'}
+                                  {table.bills.length === 1
+                                    ? ` · ${formatBillNumber(table.bills[0])}`
+                                    : ' · Tap to view'}
                                 </p>
                               </div>
-                              <div className="text-right shrink-0">
-                                <span className="block font-mono text-sm font-bold text-[#1C1613] tabular-nums">
-                                  {formatINR(bill.total)}
+
+                              <div className="pt-2.5 border-t border-[#F0DEC7] flex items-center justify-between gap-2">
+                                <span className="font-mono text-base font-bold text-[#9A4D1A] tabular-nums whitespace-nowrap">
+                                  {formatINR(table.total)}
                                 </span>
-                                <span className="text-[11px] font-semibold text-[#9A4D1A]">
-                                  Settle →
+                                <span className="text-xs font-semibold text-[#9A4D1A] whitespace-nowrap">
+                                  {table.bills.length === 1 ? 'Settle →' : 'Bills →'}
                                 </span>
                               </div>
                             </button>
@@ -701,43 +1338,21 @@ export function AdminPortal({
                         })}
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+                  );
+                })}
+              </div>
             </section>
-
-            {/* Available Tables Overview */}
-            {emptyTables.length > 0 && (
-              <section className="space-y-2.5 pt-2">
-                <h3 className="text-xs font-semibold text-[#6E6359]">
-                  Available Tables ({emptyTables.length})
-                </h3>
-                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
-                  {emptyTables.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => openCounterDrawer('DINE_IN', t.id)}
-                      className="min-h-[56px] rounded-xl bg-white border border-[#E7E2D8] hover:border-[#9A4D1A] p-2.5 text-left transition-colors"
-                    >
-                      <span className="block font-mono text-sm font-bold text-[#1C1613]">
-                        {t.id}
-                      </span>
-                      <span className="block text-[11px] text-[#6E6359]">Open</span>
-                    </button>
-                  ))}
-                </div>
-              </section>
-            )}
           </div>
         )}
 
         {activeTab === 'ARCHIVE' && role === 'OWNER' && <BillArchiveTab cafe={cafe} />}
         {activeTab === 'MENU' && role === 'OWNER' && <MenuManagerTab cafe={cafe} />}
-        {activeTab === 'TABLES_QR' && role === 'OWNER' && (
-          <TablesSecurityQrTab
+        {activeTab === 'FLOOR_QR' && role === 'OWNER' && <FloorAndQrTab cafe={cafe} />}
+        {activeTab === 'SETTINGS' && role === 'OWNER' && (
+          <SettingsTab
             cafe={cafe}
             telemetry={telemetry}
+            initialSubTab={settingsSubTab}
             demoSwitcherHiddenByUrl={demoSwitcherHiddenByUrl}
             onUnlockDemoSwitcher={onUnlockDemoSwitcher}
           />
@@ -745,10 +1360,137 @@ export function AdminPortal({
         {activeTab === 'ANALYTICS' && role === 'OWNER' && (
           <AnalyticsCrmAuditTab
             cafe={cafe}
-            onNavigateSettings={() => setActiveTab('TABLES_QR')}
+            onNavigateSettings={() => {
+              setSettingsSubTab('AUTOMATION');
+              setActiveTab('SETTINGS');
+            }}
           />
         )}
       </main>
+
+      {/* Multi-Bill Table Selector Modal (2+ open bills on one table) */}
+      {multiBillTable && multiBillTable.bills.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Open bills on ${multiBillTable.label}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMultiBillTableId(null);
+          }}
+        >
+          <div className="w-full max-w-md bg-white rounded-2xl border border-[#E7E2D8] shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-4 border-b border-[#EAE4D9] bg-[#FAF8F4] flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="font-display text-xl font-bold text-[#1C1613]">
+                    {multiBillTable.label}
+                  </h3>
+                  {multiBillTable.zone && (
+                    <span className="text-xs text-[#6E6359]">
+                      · {multiBillTable.zone}
+                    </span>
+                  )}
+                  {multiBillTable.oldestCreatedAt && (
+                    <span className="text-xs font-mono font-semibold text-[#9A4D1A] tabular-nums">
+                      · {formatDwellTime(multiBillTable.oldestCreatedAt, floorNow)} dwell
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-[#6E6359] mt-0.5 tabular-nums">
+                  {multiBillTable.bills.length} open bills · Combined total{' '}
+                  <strong className="font-mono text-[#1C1613]">
+                    {formatINR(multiBillTable.total)}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMultiBillTableId(null)}
+                aria-label="Close table bills selector"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[#EAE4D9] text-[#6E6359]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {multiBillTable.bills.map((bill) => {
+                const itemCount = bill.items
+                  .filter((i) => !i.voided)
+                  .reduce((s, i) => s + i.quantity, 0);
+                return (
+                  <button
+                    key={bill.bill_id}
+                    type="button"
+                    onClick={() => {
+                      setMultiBillTableId(null);
+                      setSelectedBillId(bill.bill_id);
+                    }}
+                    className="w-full min-h-[64px] px-4 py-3 rounded-xl border border-[#E7E2D8] bg-[#FBF9F5] hover:border-[#9A4D1A] hover:bg-[#FFF9F2] flex items-center justify-between gap-3 text-left transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-[#1C1613] truncate">
+                        <span className="font-mono text-xs text-[#9A4D1A] tabular-nums whitespace-nowrap mr-1.5">
+                          {formatBillNumber(bill)}
+                        </span>
+                        {bill.customer_name}
+                      </p>
+                      <p className="text-xs text-[#6E6359] tabular-nums mt-0.5">
+                        {itemCount} {itemCount === 1 ? 'item' : 'items'} ·{' '}
+                        {formatDwellTime(bill.created_at, floorNow)} ago ·{' '}
+                        {bill.source === 'QR'
+                          ? 'QR Order'
+                          : bill.source === 'ORDER_PORTAL'
+                          ? 'Staff KDS'
+                          : 'Counter'}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className="block font-mono text-sm font-bold text-[#1C1613] tabular-nums whitespace-nowrap">
+                        {formatINR(bill.total)}
+                      </span>
+                      <span className="text-xs font-semibold text-[#9A4D1A]">
+                        Settle →
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="p-4 border-t border-[#EAE4D9] bg-[#FAF8F4] space-y-2">
+              {multiBillTable.bills.length >= 2 && (
+                <button
+                  type="button"
+                  disabled={mergingTable}
+                  onClick={() => void handleMergeAllOnTable(multiBillTable.bills)}
+                  className="w-full min-h-[46px] px-4 rounded-xl bg-[#1C1613] hover:bg-[#322721] disabled:opacity-45 text-white text-xs font-bold flex items-center justify-center gap-2"
+                >
+                  <GitMerge className="w-4 h-4" />
+                  <span>
+                    {mergingTable
+                      ? 'Merging Bills...'
+                      : `Merge All ${multiBillTable.bills.length} Bills on ${multiBillTable.id}`}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const tId = multiBillTable.id;
+                  setMultiBillTableId(null);
+                  openCounterDrawer('DINE_IN', tId);
+                }}
+                className="w-full min-h-[44px] px-4 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Counter Order on {multiBillTable.id}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Bill Detail & Settlement Drawer */}
       {selectedBill && (
@@ -760,75 +1502,101 @@ export function AdminPortal({
           onClose={() => setSelectedBillId(null)}
           onOpenUpiSettings={() => {
             setSelectedBillId(null);
-            requestOwnerAccess('TABLES_QR');
+            requestOwnerAccess('SETTINGS', 'PAYMENTS');
           }}
         />
       )}
 
-      {/* 4-Digit Owner PIN Gate Modal */}
+      {/* Owner Elevation PIN Modal (Cashier → Owner) */}
       {showPinModal && (
+        <PinGateModal
+          variant="modal"
+          theme="light"
+          cafeName={cafe.settings.cafeName}
+          title="Owner Access PIN"
+          subtitle="Unlock Menu Management, Floor & QR, Settings, Archive, unlimited discounts, and Analytics."
+          defaultRemember={false}
+          rememberLabel="Remember Owner on this device"
+          submitLabel="Unlock Owner"
+          onVerify={handleOwnerElevationVerify}
+          onCancel={() => setShowPinModal(false)}
+        />
+      )}
+
+      {/* Reject Pending Online Takeaway Reason Modal */}
+      {rejectingBill && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Enter Owner PIN"
+          aria-label="Reject online takeaway order"
         >
           <form
-            onSubmit={handlePinSubmit}
-            className="w-full max-w-sm bg-white rounded-2xl border border-[#E7E2D8] p-6 space-y-4 shadow-2xl"
+            onSubmit={handleConfirmRejectPending}
+            className="w-full max-w-sm bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4 shadow-2xl"
           >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Shield className="w-5 h-5 text-[#9A4D1A]" />
-                <h3 className="text-base font-bold text-[#1C1613]">Owner Access PIN</h3>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#B91C1C]">
+                  Reject {rejectingBill.token_number ? `Token ${rejectingBill.token_number}` : 'Order'}
+                </h3>
+                <p className="text-xs text-[#6E6359] mt-0.5">
+                  The customer&apos;s Pickup Pass will show this reason immediately.
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setShowPinModal(false)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-[#F3EFE8]"
+                onClick={() => setRejectingBill(null)}
+                aria-label="Close reject dialog"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[#F3EFE8]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-[#6E6359]">
-              Enter your 4-digit Owner PIN to unlock Menu Management, Archive, QR Setup,
-              unlimited discounts, and Analytics.
-              {cafe.settings.ownerPin === '1234' && (
-                <span className="block mt-1 font-mono text-[#9A4D1A]">
-                  Default PIN: 1234 (editable in Tables &amp; QR Settings)
-                </span>
+
+            <div className="flex flex-wrap gap-1.5">
+              {['Out of stock', 'Kitchen too busy', 'Could not verify phone'].map(
+                (preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setRejectReason(preset)}
+                    className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold ${
+                      rejectReason === preset
+                        ? 'bg-[#B91C1C] border-[#B91C1C] text-white'
+                        : 'bg-[#FAF8F4] border-[#E2DACD] text-[#1C1613]'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                )
               )}
-            </p>
+            </div>
+
             <input
-              type="password"
-              inputMode="numeric"
-              maxLength={4}
-              autoFocus
+              type="text"
               required
-              value={pinEntry}
-              onChange={(e) => {
-                setPinEntry(e.target.value.replace(/\D/g, '').slice(0, 4));
-                setPinError('');
-              }}
-              placeholder="••••"
-              className="w-full min-h-[52px] text-center font-mono text-2xl tracking-[0.4em] rounded-xl border border-[#E2DACD] bg-[#FBF9F5] outline-none focus:border-[#9A4D1A]"
+              minLength={3}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="Reason shown to customer..."
+              className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-sm outline-none focus:border-[#B91C1C]"
             />
-            {pinError && (
-              <p className="text-xs font-semibold text-[#B91C1C]">{pinError}</p>
-            )}
+
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => setShowPinModal(false)}
+                onClick={() => setRejectingBill(null)}
                 className="min-h-[46px] rounded-xl border border-[#D8D0C3] text-sm font-semibold"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="min-h-[46px] rounded-xl bg-[#1C1613] text-white text-sm font-bold"
+                disabled={busyPendingBillId === rejectingBill.bill_id || rejectReason.trim().length < 3}
+                className="min-h-[46px] rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-45 text-white text-sm font-bold"
               >
-                Unlock Owner
+                Confirm Reject
               </button>
             </div>
           </form>
@@ -856,6 +1624,7 @@ export function AdminPortal({
               <button
                 type="button"
                 onClick={() => setShowCounterPos(false)}
+                aria-label="Close counter order drawer"
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[#EAE4D9]"
               >
                 <X className="w-5 h-5" />
@@ -877,7 +1646,7 @@ export function AdminPortal({
                           setPosTableId(cafe.tables[0]?.id || 'T1');
                         }
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-bold transition-colors ${
+                      className={`min-h-[44px] rounded-lg text-xs font-bold transition-colors ${
                         posOrderType === 'DINE_IN'
                           ? 'bg-white text-[#1C1613] shadow-xs'
                           : 'text-[#6E6359] hover:text-[#1C1613]'
@@ -892,7 +1661,7 @@ export function AdminPortal({
                         setPosTableId('Takeaway');
                         setPosTargetBillId('NEW');
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                      className={`min-h-[44px] rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
                         posOrderType === 'TAKEAWAY'
                           ? 'bg-[#6D28D9] text-white shadow-xs'
                           : 'text-[#6E6359] hover:text-[#1C1613]'
@@ -914,7 +1683,7 @@ export function AdminPortal({
                             setPosTableId(t.id);
                             setPosTargetBillId('NEW');
                           }}
-                          className={`min-h-[38px] px-3 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 border ${
+                          className={`min-h-[44px] px-3 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 border ${
                             posTableId === t.id
                               ? 'bg-[#1C1613] border-[#1C1613] text-white'
                               : 'bg-white border-[#E2DACD] text-[#1C1613]'
@@ -926,14 +1695,14 @@ export function AdminPortal({
                     </div>
                   ) : (
                     <div className="space-y-1.5">
-                      <p className="text-[11px] font-semibold text-[#6E6359]">
+                      <p className="text-xs font-semibold text-[#6E6359]">
                         Takeaway Token Destination:
                       </p>
                       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                         <button
                           type="button"
                           onClick={() => setPosTargetBillId('NEW')}
-                          className={`min-h-[38px] px-3 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 border ${
+                          className={`min-h-[44px] px-3 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 border ${
                             posTargetBillId === 'NEW'
                               ? 'bg-[#6D28D9] border-[#6D28D9] text-white'
                               : 'bg-white border-[#E2DACD] text-[#1C1613]'
@@ -946,13 +1715,13 @@ export function AdminPortal({
                             key={tb.bill_id}
                             type="button"
                             onClick={() => setPosTargetBillId(tb.bill_id)}
-                            className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border ${
+                            className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border ${
                               posTargetBillId === tb.bill_id
                                 ? 'bg-[#6D28D9] border-[#6D28D9] text-white'
                                 : 'bg-white border-[#E2DACD] text-[#1C1613]'
                             }`}
                           >
-                            Add-On {tb.token_number || 'Parcel'} · {tb.customer_name}
+                            Add-On {tb.token_number ? `PARCEL ${tb.token_number}` : 'Parcel'} · {tb.customer_name}
                           </button>
                         ))}
                       </div>
@@ -970,7 +1739,7 @@ export function AdminPortal({
                             ? 'Guest Name (Optional · Auto Token)'
                             : 'Guest Name (Counter Guest)'
                         }
-                        className="min-h-[42px] px-3 rounded-xl bg-white border border-[#E2DACD] text-xs"
+                        className="min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] text-xs"
                       />
                       <input
                         type="tel"
@@ -979,7 +1748,7 @@ export function AdminPortal({
                           setPosPhone(e.target.value.replace(/\D/g, '').slice(0, 10))
                         }
                         placeholder="Phone (Optional · WhatsApp)"
-                        className="min-h-[42px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-xs"
+                        className="min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-xs"
                       />
                     </div>
                   )}
@@ -992,13 +1761,13 @@ export function AdminPortal({
                         value={posSearch}
                         onChange={(e) => setPosSearch(e.target.value)}
                         placeholder="Search 170+ items..."
-                        className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-white border border-[#E2DACD] text-xs"
+                        className="w-full min-h-[44px] pl-9 pr-3 rounded-xl bg-white border border-[#E2DACD] text-xs"
                       />
                     </div>
                     <select
                       value={posCategory}
                       onChange={(e) => setPosCategory(e.target.value)}
-                      className="min-h-[42px] max-w-[155px] px-2.5 rounded-xl bg-white border border-[#E2DACD] text-xs"
+                      className="min-h-[44px] max-w-[155px] px-2.5 rounded-xl bg-white border border-[#E2DACD] text-xs"
                     >
                       <option value="ALL">All Categories</option>
                       {allCategories.map((c) => (
@@ -1031,7 +1800,7 @@ export function AdminPortal({
                           <div className="mt-2 space-y-0.5">
                             <div className="flex items-baseline gap-1.5 font-mono text-xs tabular-nums">
                               {pricing.isDiscounted && (
-                                <span className="line-through text-[#8C8277] text-[11px]">
+                                <span className="line-through text-[#8C8277] text-xs">
                                   {formatINR(pricing.originalPrice)}
                                 </span>
                               )}
@@ -1040,12 +1809,12 @@ export function AdminPortal({
                               </span>
                             </div>
                             {pricing.isDiscounted && (
-                              <span className="block text-[10px] font-bold text-[#15803D] truncate">
+                              <span className="block text-xs font-bold text-[#15803D] truncate">
                                 Happy Hour -{pricing.discountPercent}%
                               </span>
                             )}
                             {!pricing.isAvailable && pricing.scheduleWindowText && (
-                              <span className="block text-[10px] text-[#6E6359] truncate">
+                              <span className="block text-xs text-[#6E6359] truncate">
                                 Scheduled: {pricing.scheduleWindowText}
                               </span>
                             )}
@@ -1068,7 +1837,7 @@ export function AdminPortal({
                     <button
                       type="button"
                       onClick={() => setPosCart([])}
-                      className="text-xs text-[#B91C1C]"
+                      className="min-h-[44px] px-2 text-xs text-[#B91C1C]"
                     >
                       Clear
                     </button>
@@ -1091,7 +1860,7 @@ export function AdminPortal({
                             {ci.menuItem.name}
                           </p>
                           {ci.modifiers.length > 0 && (
-                            <p className="text-[11px] text-[#6E6359]">
+                            <p className="text-xs text-[#6E6359]">
                               {ci.modifiers.map((m) => m.optionLabel).join(' · ')}
                             </p>
                           )}
@@ -1103,9 +1872,10 @@ export function AdminPortal({
                           <button
                             type="button"
                             onClick={() => updatePosQty(ci.cartKey, -1)}
-                            className="w-8 h-8 flex items-center justify-center"
+                            aria-label={`Decrease quantity of ${ci.menuItem.name}`}
+                            className="min-h-[44px] min-w-[44px] flex items-center justify-center"
                           >
-                            <Minus className="w-3 h-3" />
+                            <Minus className="w-3.5 h-3.5" />
                           </button>
                           <span className="w-6 text-center font-mono text-xs font-bold tabular-nums">
                             {ci.quantity}
@@ -1113,9 +1883,10 @@ export function AdminPortal({
                           <button
                             type="button"
                             onClick={() => updatePosQty(ci.cartKey, 1)}
-                            className="w-8 h-8 flex items-center justify-center"
+                            aria-label={`Increase quantity of ${ci.menuItem.name}`}
+                            className="min-h-[44px] min-w-[44px] flex items-center justify-center"
                           >
-                            <Plus className="w-3 h-3" />
+                            <Plus className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>
@@ -1130,7 +1901,7 @@ export function AdminPortal({
                         <span className="font-semibold text-[#1C1613]">
                           Parcel Packaging Charge
                         </span>
-                        <span className="block text-[11px] text-[#6E6359] font-mono tabular-nums">
+                        <span className="block text-xs text-[#6E6359] font-mono tabular-nums">
                           {posSelectedExistingBill?.parcel_charge_waived || posWaiveParcel
                             ? 'Waived (₹0)'
                             : cafe.settings.parcelChargeMode === 'NONE'
@@ -1149,7 +1920,7 @@ export function AdminPortal({
                             <button
                               type="button"
                               onClick={() => setPosWaiveParcel((w) => !w)}
-                              className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border ${
+                              className={`min-h-[44px] px-3 rounded-lg text-xs font-bold border ${
                                 posWaiveParcel
                                   ? 'bg-[#6D28D9] border-[#6D28D9] text-white'
                                   : 'bg-white border-[#D8D0C3] text-[#1C1613]'
@@ -1163,7 +1934,13 @@ export function AdminPortal({
                   )}
 
                   <div className="flex justify-between text-sm font-bold text-[#1C1613]">
-                    <span>Est. Total (incl. 5% GST)</span>
+                    <span>
+                      {posTaxConfig.taxMode === 'NONE'
+                        ? 'Est. Total'
+                        : posTaxConfig.taxMode === 'INCLUSIVE'
+                        ? `Est. Total (incl. ${posTaxConfig.gstRatePercent}% GST)`
+                        : `Est. Total (+ ${posTaxConfig.gstRatePercent}% GST)`}
+                    </span>
                     <span className="font-mono tabular-nums">{formatINR(posTotal)}</span>
                   </div>
                   <button
@@ -1195,7 +1972,15 @@ export function AdminPortal({
         <ZReportModal
           settings={cafe.settings}
           openBills={openBills}
+          actorRole={role}
           onClose={() => setShowZReport(false)}
+        />
+      )}
+
+      {showPettyCash && (
+        <PettyCashModal
+          actorRole={role}
+          onClose={() => setShowPettyCash(false)}
         />
       )}
 
