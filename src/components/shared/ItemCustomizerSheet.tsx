@@ -133,13 +133,15 @@ export function ItemCustomizerSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-[2px]"
+      className="brewos-fade-in fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`Customize ${item.name}`}
+      onClick={onClose}
     >
       <div
-        className={`w-full sm:max-w-lg max-h-[88vh] flex flex-col rounded-t-3xl sm:rounded-2xl border shadow-2xl overflow-hidden ${surfaceBg}`}
+        onClick={(e) => e.stopPropagation()}
+        className={`brewos-sheet-up w-full sm:max-w-lg max-h-[88vh] flex flex-col rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden ${surfaceBg}`}
       >
         {/* Mobile drag affordance */}
         <div className="sm:hidden pt-3 pb-1 flex justify-center">
@@ -320,13 +322,13 @@ export function ItemCustomizerSheet({
           <button
             type="button"
             onClick={handleAdd}
-            className={`flex-1 min-h-[48px] px-5 rounded-xl font-semibold text-sm flex items-center justify-between transition-transform active:scale-[0.98] ${
+            className={`flex-1 min-h-[48px] px-5 rounded-xl font-bold text-sm flex items-center justify-between transition-transform active:scale-[0.98] ${
               dark
                 ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white'
-                : 'bg-[#1C1613] hover:bg-[#322721] text-white'
+                : 'bg-brand-accent text-white shadow-md'
             }`}
           >
-            <span>Add Item</span>
+            <span>Add to Cart</span>
             <span className="font-mono tabular-nums">
               {formatINR(unitPrice * quantity)}
             </span>

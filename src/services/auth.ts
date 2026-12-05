@@ -2,9 +2,12 @@ import { FirebaseApp, getApps, initializeApp } from 'firebase/app';
 import {
   Auth,
   getAuth,
+  GoogleAuthProvider,
   onAuthStateChanged,
+  sendPasswordResetEmail,
   signInAnonymously,
   signInWithEmailAndPassword,
+  signInWithPopup,
   signOut,
   User,
 } from 'firebase/auth';
@@ -176,9 +179,21 @@ function mapFirebaseAuthError(err: unknown): string {
     return 'Unable to reach Firebase Auth. Check your internet connection and retry.';
   }
   if (code === 'auth/user-disabled') {
-    return 'This staff account has been disabled in Firebase Authentication.';
+    return 'This account has been disabled in Firebase Authentication.';
   }
-  return 'Could not authorize this device. Verify Firebase Email/Password auth is enabled.';
+  if (code === 'auth/operation-not-allowed') {
+    return 'This sign-in method is not enabled in Firebase Console → Authentication → Sign-in method.';
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Sign-in popup was closed before completing.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Sign-in popup was blocked by the browser. Allow popups or sign in with email & password.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This domain is not listed under Firebase Console → Authentication → Settings → Authorized domains.';
+  }
+  return 'Could not authorize this device. Check Firebase Authentication providers and try again.';
 }
 
 export async function signInStaffWithEmailPassword(
@@ -191,11 +206,48 @@ export async function signInStaffWithEmailPassword(
 
   const cleanEmail = email.trim();
   if (!cleanEmail || !password) {
-    return { ok: false, error: 'Enter both your staff email and password.' };
+    return { ok: false, error: 'Enter both your email and password.' };
   }
 
   try {
     await signInWithEmailAndPassword(auth, cleanEmail, password);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: mapFirebaseAuthError(err) };
+  }
+}
+
+export async function signInStaffWithGoogle(): Promise<
+  { ok: true } | { ok: false; error: string }
+> {
+  if (!IS_FIREBASE_LIVE) return { ok: true };
+  const auth = getFirebaseAuth();
+  if (!auth) return { ok: false, error: 'Firebase Auth is not initialized.' };
+
+  try {
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    await signInWithPopup(auth, provider);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: mapFirebaseAuthError(err) };
+  }
+}
+
+export async function sendStaffPasswordResetEmail(
+  email: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!IS_FIREBASE_LIVE) return { ok: true };
+  const auth = getFirebaseAuth();
+  if (!auth) return { ok: false, error: 'Firebase Auth is not initialized.' };
+
+  const cleanEmail = email.trim();
+  if (!cleanEmail) {
+    return { ok: false, error: 'Enter your email address first.' };
+  }
+
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: mapFirebaseAuthError(err) };

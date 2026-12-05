@@ -581,7 +581,7 @@ export function BillDetailDrawer({
                   type="button"
                   disabled={busy}
                   onClick={handleSaveDiscount}
-                  className="min-h-[44px] px-4 rounded-xl bg-[#9A4D1A] text-white text-xs font-semibold"
+                  className="min-h-[44px] px-4 rounded-xl bg-[#9A4D1A] disabled:opacity-45 text-white text-xs font-semibold"
                 >
                   Apply
                 </button>

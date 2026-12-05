@@ -3,16 +3,24 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // =========================================================================
-    // Helper Functions
+    // SUPER-ADMIN SETUP
+    // Before deploying to production, replace 'replace_with_superadmin_email'
+    // below with your lowercase Firebase Authentication Super-Admin email(s).
+    // Example: ['owner@yourcafe.com']
     // =========================================================================
     function isSignedIn() {
       return request.auth != null;
     }
 
-    // Staff = authenticated via Firebase Email/Password (non-anonymous)
     function isStaff() {
       return isSignedIn()
         && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isSuperAdmin() {
+      return isStaff()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in ['replace_with_superadmin_email'];
     }
 
     function isGuestOwner(data) {
@@ -23,32 +31,33 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 1. Cafe Configuration Split (Public Storefront vs. Private Staff Auth)
+    // 1. Cafe Private Staff Config & Isolated Atomic Counters
     // =========================================================================
-    // Public storefront catalog & menu: 1-read load for all guests; staff-only writes
-    match /cafes/default_cafe {
-      allow read: if true;
-      allow write: if isStaff();
-    }
-
-    // Private staff credentials (PIN hashes, authVersion, ownerWhatsApp): strictly staff-only
     match /cafes/default_cafe_private {
       allow read, write: if isStaff();
+      allow delete: if isSuperAdmin();
     }
 
-    // Atomic sequence counters (#1001+ bills, #101+ takeaway tokens, FY invoices):
-    // Signed-in guests run transactions to allocate bill & takeaway tokens cleanly
     match /cafes/default_cafe_counters {
       allow read, write: if isSignedIn();
-    }
-
-    // Deny any other arbitrary docs under /cafes by default unless staff
-    match /cafes/{otherDoc} {
-      allow read, write: if isStaff();
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================
-    // 2. Guest-Owned Operational Collections (Bills, KOTs, Service Requests)
+    // 2. Public Cafe Storefront Config (1-Read Menu, Tables, Tax, Brand Accent)
+    // Explicitly guarded against overlapping match leaks on private/counters docs.
+    // =========================================================================
+    match /cafes/{cafeId} {
+      allow read: if cafeId != 'default_cafe_private'
+        && cafeId != 'default_cafe_counters';
+      allow create, update: if cafeId != 'default_cafe_private'
+        && cafeId != 'default_cafe_counters'
+        && isStaff();
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 3. Operational Collections (Guest Ownership + Staff Controls + SuperAdmin Wipe)
     // =========================================================================
     match /bills/{billId} {
       allow read: if isStaff() || isGuestOwner(resource.data);
@@ -64,13 +73,14 @@ service cloud.firestore {
           && resource.data.status in ['OPEN', 'PENDING_APPROVAL']
           && request.resource.data.status in ['OPEN', 'PENDING_APPROVAL']
         );
-      allow delete: if isStaff();
+      allow delete: if isSuperAdmin()
+        || (isStaff() && resource.data.status != 'PAID');
     }
 
     match /kots/{kotId} {
       allow read: if isStaff() || isGuestOwner(resource.data);
       allow create: if isStaff() || isGuestOwner(request.resource.data);
-      allow update, delete: if isStaff();
+      allow update, delete: if isStaff() || isSuperAdmin();
     }
 
     match /serviceRequests/{reqId} {
@@ -78,29 +88,34 @@ service cloud.firestore {
       allow create: if isStaff() || isGuestOwner(request.resource.data);
       allow update: if isStaff()
         || (isGuestOwner(resource.data) && isGuestOwner(request.resource.data));
-      allow delete: if isStaff();
+      allow delete: if isStaff() || isSuperAdmin();
     }
 
     // =========================================================================
-    // 3. Staff-Only Back-Office Collections (Expenses, Summaries, CRM, Audits)
+    // 4. Back-Office Collections
     // =========================================================================
-    match /expenses/{expenseId} {
-      allow read, write: if isStaff();
-    }
-
-    match /dailySummaries/{dateKey} {
-      allow read, write: if isStaff();
+    match /dailySummaries/{dateId} {
+      // Anonymous guests may fetch today's single summary doc for prep-time estimates
+      allow get: if isSignedIn();
+      allow list, write: if isStaff();
+      allow delete: if isSuperAdmin();
     }
 
     match /customers/{phoneId} {
-      allow read, write: if isStaff();
+      allow read, write, delete: if isStaff() || isSuperAdmin();
+    }
+
+    match /expenses/{expenseId} {
+      allow read, write, delete: if isStaff() || isSuperAdmin();
     }
 
     match /auditLogs/{logId} {
-      allow read, write: if isStaff();
+      allow read, create: if isStaff();
+      allow update: if false;
+      allow delete: if isSuperAdmin();
     }
 
-    // Default deny for everything else
+    // Default deny everything else
     match /{document=**} {
       allow read, write: if false;
     }

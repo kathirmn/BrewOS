@@ -65,7 +65,9 @@ import {
   verifyOwnerOnlyPin,
 } from '../../utils/pinAuth';
 import { calculateGstTotals, resolveTaxConfig } from '../../utils/taxMath';
+import { BrewOSWatermark } from '../BrewOSWatermark';
 import { DietaryMark } from '../shared/DietaryMark';
+import { CafeUninitializedState } from '../shared/ErrorBoundary';
 import { ItemCustomizerSheet } from '../shared/ItemCustomizerSheet';
 import { PinGateModal } from '../shared/PinGateModal';
 import { StaffAuthScreen } from '../shared/StaffAuthScreen';
@@ -111,6 +113,7 @@ export function AdminPortal({
 }: AdminPortalProps) {
   const {
     cafe,
+    cafeMissing,
     cafePrivateLoaded,
     staffAuthState,
     syncHealth,
@@ -660,6 +663,10 @@ export function AdminPortal({
     }
   };
 
+  if (cafeMissing) {
+    return <CafeUninitializedState theme="light" />;
+  }
+
   // Tier 1: Real Firebase Staff Device Authorization
   if (!staffAuthState.ready) {
     return (
@@ -749,7 +756,8 @@ export function AdminPortal({
   const liveOpenRevenue = openBills.reduce((sum, b) => sum + b.total, 0);
 
   return (
-    <div className="min-h-[calc(100vh-48px)] bg-[#F7F5F0] text-[#1C1613] flex flex-col lg:flex-row">
+    <div className="min-h-[calc(100vh-48px)] bg-[#F7F5F0] text-[#1C1613] flex flex-col">
+      <div className="flex-1 flex flex-col lg:flex-row">
       {/* Tablet/Desktop Left Navigation Rail */}
       <aside className="no-print lg:w-64 lg:shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-[#E7E2D8] flex flex-col">
         <div className="px-4 py-4 border-b border-[#EAE4D9] flex items-center justify-between lg:block">
@@ -872,6 +880,9 @@ export function AdminPortal({
               <span className="text-[#15803D] font-semibold">{telemetry.sessionReads}</span>
             </div>
           </div>
+          <div className="pt-2.5 border-t border-[#EAE4D9] flex justify-center">
+            <BrewOSWatermark variant="light" />
+          </div>
         </div>
       </aside>
 
@@ -895,7 +906,7 @@ export function AdminPortal({
                   type="button"
                   disabled={togglingOnlineTakeaway}
                   onClick={() => void handleToggleOnlineTakeaway()}
-                  className={`min-h-[46px] px-3.5 rounded-xl border text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-colors ${
+                  className={`min-h-[46px] px-3.5 rounded-xl border text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     cafe.settings.onlineTakeawayEnabled === false
                       ? 'bg-[#FFFBEB] border-amber-300 text-[#92400E] hover:bg-amber-100'
                       : 'bg-[#ECFDF5] border-emerald-300 text-[#15803D] hover:bg-emerald-100'
@@ -1366,7 +1377,11 @@ export function AdminPortal({
             }}
           />
         )}
+        <footer className="no-print lg:hidden pt-8 pb-4 flex justify-center">
+          <BrewOSWatermark variant="light" />
+        </footer>
       </main>
+      </div>
 
       {/* Multi-Bill Table Selector Modal (2+ open bills on one table) */}
       {multiBillTable && multiBillTable.bills.length > 0 && (

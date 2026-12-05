@@ -1,5 +1,11 @@
 import React, { lazy, Suspense, useEffect, useState } from 'react';
-import { Flame, LayoutDashboard, Lock, Smartphone, X } from 'lucide-react';
+import {
+  Flame,
+  LayoutDashboard,
+  Lock,
+  Smartphone,
+  X,
+} from 'lucide-react';
 import { PortalDataProvider, usePortalData } from './context/PortalDataProvider';
 import { IS_FIREBASE_LIVE } from './services/db';
 import { ErrorBoundary, OfflineBanner } from './components/shared/ErrorBoundary';
@@ -11,7 +17,14 @@ import {
   verifyOrderPortalPin,
 } from './utils/pinAuth';
 
-// Portal-level code splitting: Customer phones never download Admin or KDS bundles
+// Strict portal-level code splitting:
+// Guest phones only download CustomerPortal; Admin POS, KDS, and Super-Admin load on demand.
+const SuperAdminPortal = lazy(() =>
+  import('./components/superadmin/SuperAdminPortal').then((m) => ({
+    default: m.SuperAdminPortal,
+  }))
+);
+
 const CustomerPortal = lazy(() =>
   import('./components/customer/CustomerPortal').then((m) => ({
     default: m.CustomerPortal,
@@ -30,13 +43,95 @@ const AdminPortal = lazy(() =>
   }))
 );
 
-function PortalLoadingFallback({ portal }: { portal: PortalType }) {
-  const isDark = portal === 'order';
+type LoadingViewType = 'superadmin' | PortalType;
+
+interface SingleCafeRoute {
+  view: 'superadmin' | 'portal';
+  portal: PortalType;
+  table: string;
+  tableLockedByQr: boolean;
+  takeawayMode: boolean;
+  demoSwitcherUnlocked: boolean;
+}
+
+function parseSingleCafeRoute(): SingleCafeRoute {
+  if (typeof window === 'undefined') {
+    return {
+      view: 'portal',
+      portal: 'customer',
+      table: 'T1',
+      tableLockedByQr: false,
+      takeawayMode: true,
+      demoSwitcherUnlocked: false,
+    };
+  }
+
+  const normalizedPath = window.location.pathname.replace(/\/+$/, '') || '/';
+  const params = new URLSearchParams(window.location.search);
+  const rawPortal = (params.get('portal') || '').toLowerCase();
+
+  // Check Super-Admin FIRST before any removed-route redirect or customer/takeaway fallback
+  if (normalizedPath === '/superadmin' || rawPortal === 'superadmin') {
+    return {
+      view: 'superadmin',
+      portal: 'admin',
+      table: 'T1',
+      tableLockedByQr: false,
+      takeawayMode: false,
+      demoSwitcherUnlocked: false,
+    };
+  }
+
+  // Any removed or unknown path (e.g. /demo, /c/*) redirects cleanly to root / Takeaway Menu
+  if (normalizedPath !== '/') {
+    window.history.replaceState({}, '', '/');
+    return {
+      view: 'portal',
+      portal: 'customer',
+      table: 'T1',
+      tableLockedByQr: false,
+      takeawayMode: true,
+      demoSwitcherUnlocked: false,
+    };
+  }
+
+  const rawTable = (params.get('table') || '').trim();
+  const demoParamEnabled =
+    params.get('demo') === '1' || params.get('demo') === 'true';
+
+  const portal: PortalType =
+    rawPortal === 'order' || rawPortal === 'admin' || rawPortal === 'customer'
+      ? rawPortal
+      : 'customer';
+
+  const tableLockedByQr = Boolean(rawTable);
+  const takeawayMode =
+    portal === 'customer' && !tableLockedByQr;
+
+  return {
+    view: 'portal',
+    portal,
+    table: rawTable || 'T1',
+    tableLockedByQr,
+    takeawayMode,
+    demoSwitcherUnlocked: demoParamEnabled,
+  };
+}
+
+function navigateSingleCafeUrl(url: string) {
+  window.history.pushState({}, '', url);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+}
+
+function PortalLoadingFallback({ view }: { view: LoadingViewType }) {
+  const isDark = view === 'order' || view === 'superadmin';
   const label =
-    portal === 'order'
+    view === 'order'
       ? 'Loading Kitchen Display...'
-      : portal === 'admin'
+      : view === 'admin'
       ? 'Loading Counter POS...'
+      : view === 'superadmin'
+      ? 'Loading Maintenance Console...'
       : 'Loading Menu...';
 
   return (
@@ -69,62 +164,37 @@ function PortalLoadingFallback({ portal }: { portal: PortalType }) {
   );
 }
 
-function parseUrlParams(): {
-  portal: PortalType;
-  table: string;
-  tableLockedByQr: boolean;
-  demoParamEnabled: boolean;
-  isPublicTakeawayRoot: boolean;
-} {
-  if (typeof window === 'undefined') {
-    return {
-      portal: 'customer',
-      table: 'T1',
-      tableLockedByQr: false,
-      demoParamEnabled: false,
-      isPublicTakeawayRoot: true,
-    };
-  }
-  const params = new URLSearchParams(window.location.search);
-  const rawPortal = params.get('portal');
-  const portal: PortalType =
-    rawPortal === 'order' || rawPortal === 'admin' || rawPortal === 'customer'
-      ? rawPortal
-      : 'customer';
-  const rawTable = params.get('table');
-  const tableLockedByQr = Boolean(rawTable && rawTable.trim().length > 0);
-  const table = tableLockedByQr ? rawTable!.trim().toUpperCase() : 'T1';
-  const demoParamEnabled = params.get('demo') === '1';
-  // Root URL (no ?portal=, no ?table=, no ?demo=1) opens the Public Takeaway Self-Ordering Portal
-  const isPublicTakeawayRoot = !rawPortal && !tableLockedByQr && !demoParamEnabled;
-
-  return { portal, table, tableLockedByQr, demoParamEnabled, isPublicTakeawayRoot };
-}
-
-interface AppShellProps {
-  portal: PortalType;
-  setPortal: (portal: PortalType) => void;
-  tableId: string;
-  setTableId: (tableId: string) => void;
-  tableLockedByQr: boolean;
-  isPublicTakeawayRoot: boolean;
-  switcherUnlocked: boolean;
-  setSwitcherUnlocked: (v: boolean) => void;
-}
-
-function AppShell({
-  portal,
-  setPortal,
-  tableId,
-  setTableId,
-  tableLockedByQr,
-  isPublicTakeawayRoot,
-  switcherUnlocked,
-  setSwitcherUnlocked,
-}: AppShellProps) {
+function SingleCafeShell({ route }: { route: SingleCafeRoute }) {
   const { cafe } = usePortalData();
+  const [switcherUnlocked, setSwitcherUnlocked] = useState<boolean>(
+    route.demoSwitcherUnlocked
+  );
   const [showStaffGate, setShowStaffGate] = useState(false);
   const [staffTarget, setStaffTarget] = useState<'order' | 'admin'>('admin');
+
+  useEffect(() => {
+    if (route.demoSwitcherUnlocked) {
+      setSwitcherUnlocked(true);
+    }
+  }, [route.demoSwitcherUnlocked]);
+
+  const navigatePortal = (nextPortal: PortalType) => {
+    if (nextPortal === 'customer') {
+      navigateSingleCafeUrl(
+        route.tableLockedByQr
+          ? `/?portal=customer&table=${encodeURIComponent(route.table)}`
+          : '/'
+      );
+      return;
+    }
+    navigateSingleCafeUrl(`/?portal=${nextPortal}`);
+  };
+
+  const handleChangeTable = (nextTable: string) => {
+    navigateSingleCafeUrl(
+      `/?portal=customer&table=${encodeURIComponent(nextTable)}`
+    );
+  };
 
   const openStaffGate = () => {
     setStaffTarget('admin');
@@ -157,7 +227,7 @@ function AppShell({
         });
       }
       setShowStaffGate(false);
-      setPortal('order');
+      navigatePortal('order');
       return null;
     }
 
@@ -173,7 +243,7 @@ function AppShell({
       });
     }
     setShowStaffGate(false);
-    setPortal('admin');
+    navigatePortal('admin');
     return null;
   };
 
@@ -181,34 +251,36 @@ function AppShell({
     <div className="min-h-screen flex flex-col">
       <OfflineBanner />
 
-      {/* Optional Workspace Switcher — hidden by default in production so / opens clean Public Takeaway Menu */}
+      {/* Optional Workspace Switcher — hidden by default so root / opens clean Takeaway Menu */}
       {switcherUnlocked && (
         <div className="no-print bg-[#1C1613] text-[#F7F5F0] border-b border-[#322721]">
           <div className="max-w-7xl mx-auto px-3 h-12 flex items-center justify-between gap-3">
             <span className="font-display text-sm font-bold tracking-tight whitespace-nowrap shrink-0">
-              BrewOS
+              {cafe?.settings.cafeName || 'BrewOS'}
             </span>
 
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
               <button
                 type="button"
-                onClick={() => setPortal('customer')}
+                onClick={() => navigatePortal('customer')}
                 className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                  portal === 'customer'
+                  route.portal === 'customer'
                     ? 'bg-brand-accent text-white'
                     : 'text-[#CFC7B9] hover:text-white'
                 }`}
               >
                 <Smartphone className="w-3.5 h-3.5" />
                 <span>
-                  {isPublicTakeawayRoot ? 'Takeaway Menu' : `Customer (${tableId})`}
+                  {route.takeawayMode
+                    ? 'Takeaway Menu'
+                    : `Customer (${route.table})`}
                 </span>
               </button>
               <button
                 type="button"
-                onClick={() => setPortal('order')}
+                onClick={() => navigatePortal('order')}
                 className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                  portal === 'order'
+                  route.portal === 'order'
                     ? 'bg-[#EA580C] text-white'
                     : 'text-[#CFC7B9] hover:text-white'
                 }`}
@@ -218,9 +290,9 @@ function AppShell({
               </button>
               <button
                 type="button"
-                onClick={() => setPortal('admin')}
+                onClick={() => navigatePortal('admin')}
                 className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                  portal === 'admin'
+                  route.portal === 'admin'
                     ? 'bg-white text-[#1C1613]'
                     : 'text-[#CFC7B9] hover:text-white'
                 }`}
@@ -235,18 +307,18 @@ function AppShell({
 
       {/* Active Portal View (Lazy-Loaded Per Portal) */}
       <div className="flex-1">
-        <Suspense fallback={<PortalLoadingFallback portal={portal} />}>
-          {portal === 'customer' && (
+        <Suspense fallback={<PortalLoadingFallback view={route.portal} />}>
+          {route.portal === 'customer' && (
             <CustomerPortal
-              tableId={tableId}
-              tableLockedByQr={tableLockedByQr}
-              takeawayMode={isPublicTakeawayRoot}
+              tableId={route.table}
+              tableLockedByQr={route.tableLockedByQr}
+              takeawayMode={route.takeawayMode}
               onOpenStaffGate={openStaffGate}
-              onChangeTable={setTableId}
+              onChangeTable={handleChangeTable}
             />
           )}
-          {portal === 'order' && <OrderPortal />}
-          {portal === 'admin' && (
+          {route.portal === 'order' && <OrderPortal />}
+          {route.portal === 'admin' && (
             <AdminPortal
               demoSwitcherHiddenByUrl={!switcherUnlocked}
               onUnlockDemoSwitcher={() => setSwitcherUnlocked(true)}
@@ -294,7 +366,7 @@ function AppShell({
                 type="button"
                 onClick={() => {
                   setShowStaffGate(false);
-                  setPortal('admin');
+                  navigatePortal('admin');
                 }}
                 className="w-full min-h-[52px] px-4 rounded-xl bg-[#1C1613] hover:bg-[#322721] text-white text-sm font-bold flex items-center justify-center gap-2.5 transition-colors"
               >
@@ -305,7 +377,7 @@ function AppShell({
                 type="button"
                 onClick={() => {
                   setShowStaffGate(false);
-                  setPortal('order');
+                  navigatePortal('order');
                 }}
                 className="w-full min-h-[52px] px-4 rounded-xl border border-[#D8D0C3] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-[#1C1613] text-sm font-bold flex items-center justify-center gap-2.5 transition-colors"
               >
@@ -366,46 +438,32 @@ function AppShell({
 }
 
 export default function App() {
-  const initial = parseUrlParams();
-  const [portal, setPortal] = useState<PortalType>(initial.portal);
-  const [tableId, setTableId] = useState<string>(initial.table);
-  const [tableLockedByQr, setTableLockedByQr] = useState<boolean>(
-    initial.tableLockedByQr
-  );
-  const [isPublicTakeawayRoot, setIsPublicTakeawayRoot] = useState<boolean>(
-    initial.isPublicTakeawayRoot
-  );
-  const [switcherUnlocked, setSwitcherUnlocked] = useState<boolean>(
-    initial.demoParamEnabled
+  const [route, setRoute] = useState<SingleCafeRoute>(() =>
+    parseSingleCafeRoute()
   );
 
-  // Keep state synced with browser back/forward navigation
   useEffect(() => {
     const onPopState = () => {
-      const next = parseUrlParams();
-      setPortal(next.portal);
-      setTableId(next.table);
-      setTableLockedByQr(next.tableLockedByQr);
-      setIsPublicTakeawayRoot(next.isPublicTakeawayRoot);
-      if (next.demoParamEnabled) setSwitcherUnlocked(true);
+      setRoute(parseSingleCafeRoute());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  if (route.view === 'superadmin') {
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<PortalLoadingFallback view="superadmin" />}>
+          <SuperAdminPortal />
+        </Suspense>
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
-      <PortalDataProvider portal={portal}>
-        <AppShell
-          portal={portal}
-          setPortal={setPortal}
-          tableId={tableId}
-          setTableId={setTableId}
-          tableLockedByQr={tableLockedByQr}
-          isPublicTakeawayRoot={isPublicTakeawayRoot}
-          switcherUnlocked={switcherUnlocked}
-          setSwitcherUnlocked={setSwitcherUnlocked}
-        />
+      <PortalDataProvider portal={route.portal}>
+        <SingleCafeShell route={route} />
       </PortalDataProvider>
     </ErrorBoundary>
   );

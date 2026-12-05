@@ -54,18 +54,23 @@ import {
   verifyOrderPortalPin,
 } from '../../utils/pinAuth';
 import { calculateGstTotals, resolveTaxConfig } from '../../utils/taxMath';
+import { BrewOSWatermark } from '../BrewOSWatermark';
 import { DietaryMark } from '../shared/DietaryMark';
+import { CafeUninitializedState } from '../shared/ErrorBoundary';
 import { ItemCustomizerSheet } from '../shared/ItemCustomizerSheet';
 import { PinGateModal } from '../shared/PinGateModal';
 import { StaffAuthScreen } from '../shared/StaffAuthScreen';
 import { SyncStatusBadge } from '../shared/SyncStatusBadge';
 
 const RECALL_STORAGE_KEY = 'brewos_kds_recall_v1';
-const PLATED_STORAGE_PREFIX = 'brewos_kds_plated_';
+
+function getPlatedStorageKey(kotId: string): string {
+  return `brewos_kds_plated_${kotId}`;
+}
 
 function readPlatedItems(kotId: string): Record<string, boolean> {
   try {
-    const raw = window.localStorage.getItem(`${PLATED_STORAGE_PREFIX}${kotId}`);
+    const raw = window.localStorage.getItem(getPlatedStorageKey(kotId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
@@ -76,11 +81,12 @@ function readPlatedItems(kotId: string): Record<string, boolean> {
 
 function writePlatedItems(kotId: string, map: Record<string, boolean>): void {
   try {
+    const key = getPlatedStorageKey(kotId);
     const hasAny = Object.values(map).some(Boolean);
     if (!hasAny) {
-      window.localStorage.removeItem(`${PLATED_STORAGE_PREFIX}${kotId}`);
+      window.localStorage.removeItem(key);
     } else {
-      window.localStorage.setItem(`${PLATED_STORAGE_PREFIX}${kotId}`, JSON.stringify(map));
+      window.localStorage.setItem(key, JSON.stringify(map));
     }
   } catch {
     // Ignore storage quota errors
@@ -89,7 +95,7 @@ function writePlatedItems(kotId: string, map: Record<string, boolean>): void {
 
 function removePlatedItems(kotId: string): void {
   try {
-    window.localStorage.removeItem(`${PLATED_STORAGE_PREFIX}${kotId}`);
+    window.localStorage.removeItem(getPlatedStorageKey(kotId));
   } catch {
     // Ignore storage errors
   }
@@ -109,6 +115,7 @@ interface RecalledKotMeta {
 export function OrderPortal() {
   const {
     cafe,
+    cafeMissing,
     openKots,
     newKotPulse,
     staffAuthState,
@@ -188,7 +195,7 @@ export function OrderPortal() {
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [muted, setMuted] = useState(false);
 
-  // Recall Last 5 Finished KOTs (stored locally)
+  // Recall Last 5 Finished KOTs (stored locally on this KDS tablet)
   const [recallHistory, setRecallHistory] = useState<RecalledKotMeta[]>(() => {
     try {
       const raw = window.localStorage.getItem(RECALL_STORAGE_KEY);
@@ -576,6 +583,10 @@ export function OrderPortal() {
   );
 
   const assistTotal = assistTaxSummary.total;
+
+  if (cafeMissing) {
+    return <CafeUninitializedState theme="dark" />;
+  }
 
   // Tier 1: Real Firebase Staff Device Authorization
   if (!staffAuthState.ready) {
@@ -1036,6 +1047,10 @@ export function OrderPortal() {
           </div>
         )}
       </main>
+
+      <footer className="border-t border-[#20242C] px-4 py-3 flex items-center justify-center">
+        <BrewOSWatermark variant="dark" />
+      </footer>
 
       {/* Recall Last 5 Finished KOTs Modal */}
       {showRecallModal && (

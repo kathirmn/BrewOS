@@ -913,10 +913,48 @@ export function buildDefaultTables(count = 8): TableInfo[] {
   }));
 }
 
-export function createInitialCafeDoc(): CafeDoc {
+export function buildStarterCafeMenu18(): MenuItem[] {
+  const full = buildCompleteSeedMenu();
+  const preferredIds = [
+    'coffee_cold',
+    'coffee_hazelnut_frappe',
+    'coffee_caramel_frappe',
+    'mocktail_mint_mojito',
+    'mocktail_blue_crush',
+    'shake_oreo',
+    'shake_kitkat',
+    'juice_mint_lemon',
+    'juice_watermelon',
+    'starter_peri_fries',
+    'starter_chk_popcorn',
+    'sand_chicken',
+    'burger_fried_chk',
+    'shawarma_spl_roll',
+    'biriyani_malabar_chk',
+    'chk_lollipop',
+    'gravy_pbm',
+    'rotti_butter_naan',
+  ];
+  const byId = new Map(full.map((m) => [m.id, m]));
+  const picked: MenuItem[] = [];
+  for (const id of preferredIds) {
+    const item = byId.get(id);
+    if (item) picked.push({ ...item });
+  }
+  if (picked.length < 18) {
+    const pickedIds = new Set(picked.map((p) => p.id));
+    for (const item of full) {
+      if (picked.length >= 18) break;
+      if (!pickedIds.has(item.id)) picked.push({ ...item });
+    }
+  }
+  return picked.slice(0, 18);
+}
+
+export function createInitialCafeDoc(cafeId = 'default_cafe'): CafeDoc {
   const menuItems = buildCompleteSeedMenu();
   return {
-    cafe_id: 'default_cafe',
+    cafe_id: cafeId,
     settings: {
       cafeName: 'BrewOS Kitchen & Roastery',
       tagline: 'Craft Coffee · Malabar Kitchen · Wok & Grill',
@@ -977,8 +1015,10 @@ export interface LocalStoreSnapshot {
   lastInvoiceNumber?: number;
 }
 
-export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
-  const cafe = createInitialCafeDoc();
+export function createInitialLocalPreviewStore(
+  cafeId = 'default_cafe'
+): LocalStoreSnapshot {
+  const cafe = createInitialCafeDoc(cafeId);
   const now = Date.now();
   const min = 60 * 1000;
 
@@ -1310,6 +1350,68 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
     (demo.dailySummaries[todayKey] = createEmptyDailySummary(todayKey));
   sampleExpenses.forEach((exp) => applyExpenseToDailySummary(todaySummary, exp, 1));
 
+  // Seed 1 realistic PENDING_APPROVAL Online Takeaway so Admin Approval Queue & Sandbox can be tested immediately
+  const pendingTakeawayItems = [
+    {
+      uid: 'bi_seed_pending_1',
+      menu_item_id: 'coffee_cold',
+      name: 'Cold Coffee',
+      category: 'Mocktails & Coffee Frappes',
+      dietary: 'VEG' as DietaryTag,
+      station: 'BARISTA' as Station,
+      base_price: 90,
+      unit_price: 90,
+      quantity: 2,
+      modifiers: [{ groupName: 'Add-Ons & Sugar/Ice', optionLabel: 'Less Sugar', priceDelta: 0 }],
+      note: 'Pack cups separately',
+      kot_id: 'PENDING',
+      added_at: now - 2 * min,
+    },
+    {
+      uid: 'bi_seed_pending_2',
+      menu_item_id: 'starter_peri_fries',
+      name: 'Peri Peri French Fries',
+      category: 'Starters & Snacks',
+      dietary: 'VEG' as DietaryTag,
+      station: 'KITCHEN' as Station,
+      base_price: 110,
+      unit_price: 110,
+      quantity: 1,
+      modifiers: [],
+      note: 'Extra dip',
+      kot_id: 'PENDING',
+      added_at: now - 2 * min,
+    },
+  ];
+  const pendingTotals = computeBillTotals(pendingTakeawayItems, 'NONE', 0, 30);
+  const pendingTakeawayBill: Bill = {
+    bill_id: 'BOS-1004',
+    display_number: '#1004',
+    cafe_id: cafeId,
+    table_id: 'TAKEAWAY',
+    order_type: 'TAKEAWAY',
+    token_number: '#101',
+    pickup_time_label: 'ASAP (~15m)',
+    parcel_charge_waived: false,
+    customer_name: 'Priya Subramanian',
+    customer_phone: '9845177220',
+    session_token: 'seed_sess_priya_takeaway',
+    source: 'ONLINE_TAKEAWAY',
+    status: 'PENDING_APPROVAL',
+    items: pendingTakeawayItems,
+    discount_type: 'NONE',
+    discount_value: 0,
+    ...pendingTotals,
+    payment_method: null,
+    created_at: now - 2 * min,
+    paid_at: null,
+  };
+
+  const stampedOpenBills = [openBill1, openBill2, openBill3, pendingTakeawayBill].map((b) => ({
+    ...b,
+    cafe_id: cafeId,
+  }));
+
   return {
     cafe,
     cafePrivate: {
@@ -1317,16 +1419,16 @@ export function createInitialLocalPreviewStore(): LocalStoreSnapshot {
       ownerWhatsappNumber: '',
       updated_at: now,
     },
-    bills: [openBill1, openBill2, openBill3, ...demo.bills],
+    bills: [...stampedOpenBills, ...demo.bills.map((b) => ({ ...b, cafe_id: cafeId }))],
     kots,
     serviceRequests,
     auditLogs: demo.auditLogs,
     expenses: sampleExpenses,
     dailySummaries: demo.dailySummaries,
     customers: demo.customers,
-    lastBillNumber: 1003,
+    lastBillNumber: 1004,
     takeawayTokenDate: todayKey,
-    lastTakeawayToken: 100,
+    lastTakeawayToken: 101,
     invoiceFy: getIndianFinancialYearKey(now),
     lastInvoiceNumber: demo.bills.length,
   };

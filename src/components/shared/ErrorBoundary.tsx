@@ -75,3 +75,51 @@ export function OfflineBanner() {
     </div>
   );
 }
+
+export function CafeUninitializedState({
+  theme = 'light',
+}: {
+  theme?: 'light' | 'dark';
+}) {
+  const isDark = theme === 'dark';
+  return (
+    <div
+      className={`min-h-screen flex items-center justify-center p-6 ${
+        isDark ? 'bg-[#0E1013] text-[#F4F5F7]' : 'bg-[#F7F5F0] text-[#1C1613]'
+      }`}
+    >
+      <div
+        className={`w-full max-w-md rounded-2xl border p-7 text-center space-y-4 ${
+          isDark
+            ? 'bg-[#171A20] border-[#272B33]'
+            : 'bg-white border-[#E7E2D8]'
+        }`}
+      >
+        <p className="font-display text-2xl font-bold tracking-tight">BrewOS</p>
+        <div className="space-y-1.5">
+          <h1 className="text-lg font-bold">Cafe Setup Not Initialized</h1>
+          <p
+            className={`text-sm leading-relaxed ${
+              isDark ? 'text-[#9DA3AE]' : 'text-[#6E6359]'
+            }`}
+          >
+            This cafe database is currently empty. Ask the cafe administrator to
+            initialize the menu and storefront settings before taking orders.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className={`w-full min-h-[46px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+            isDark
+              ? 'bg-white text-[#0E1013] hover:bg-[#E7E2D8]'
+              : 'bg-[#1C1613] text-white hover:bg-[#322721]'
+          }`}
+        >
+          <RefreshCw className="w-4 h-4" />
+          <span>Check Again</span>
+        </button>
+      </div>
+    </div>
+  );
+}

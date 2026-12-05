@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Delete, Lock, ShieldCheck, X } from 'lucide-react';
+import { BrewOSWatermark } from '../BrewOSWatermark';
 
 export interface PinGateModalProps {
   variant?: 'screen' | 'modal';
@@ -352,11 +353,12 @@ export function PinGateModal({
 
   return (
     <div
-      className={`min-h-screen flex items-center justify-center p-4 ${
+      className={`min-h-screen flex flex-col items-center justify-center gap-5 p-4 ${
         isDark ? 'bg-[#0E1013] text-[#F4F5F7]' : 'bg-[#F7F5F0] text-[#1C1613]'
       }`}
     >
       {content}
+      <BrewOSWatermark variant={isDark ? 'dark' : 'light'} />
     </div>
   );
 }

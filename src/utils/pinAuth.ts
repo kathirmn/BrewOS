@@ -5,6 +5,10 @@ const STORAGE_KEYS: Record<'admin' | 'order', string> = {
   admin: 'brewos_device_auth_admin_v1',
   order: 'brewos_device_auth_order_v1',
 };
+const ALT_STORAGE_KEYS: Record<'admin' | 'order', string> = {
+  admin: 'brewos_default_cafe_device_auth_admin_v1',
+  order: 'brewos_default_cafe_device_auth_order_v1',
+};
 
 // Initial fallback PINs used strictly before the Owner customizes staffAuth in Settings.
 // Never display or hint these on any lock screen.
@@ -257,7 +261,9 @@ export function getRememberedDeviceSession(
 ): RememberedDeviceSession | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEYS[portal]);
+    const raw =
+      window.localStorage.getItem(STORAGE_KEYS[portal]) ||
+      window.localStorage.getItem(ALT_STORAGE_KEYS[portal]);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<RememberedDeviceSession>;
     if (
@@ -294,6 +300,7 @@ export function clearRememberedDeviceSession(portal: 'admin' | 'order'): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(STORAGE_KEYS[portal]);
+    window.localStorage.removeItem(ALT_STORAGE_KEYS[portal]);
   } catch {
     // Ignore storage errors
   }

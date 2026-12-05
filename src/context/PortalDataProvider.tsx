@@ -31,10 +31,12 @@ import { applyBrandAccentCssVars } from '../utils/brandTheme';
 
 interface PortalDataContextValue {
   cafe: CafeDoc | null;
+  cafeMissing: boolean;
   cafePrivate: CafePrivateDoc | null;
   cafePrivateLoaded: boolean;
   staffAuthState: StaffAuthSnapshot;
   guestUid: string | null;
+  guestAuthReady: boolean;
   syncHealth: SyncHealthState;
   myBill: Bill | null;
   myKots: KOT[];
@@ -46,6 +48,7 @@ interface PortalDataContextValue {
   newKotPulse: { count: number; timestamp: number };
   newPendingTakeawayPulse: { count: number; timestamp: number };
   setMyBillId: (billId: string | null) => void;
+  seedMyBill: (bill: Bill) => void;
   myBillId: string | null;
 }
 
@@ -60,7 +63,7 @@ interface PortalDataProviderProps {
 /**
  * Rule 4 — Zero useEffect Re-Subscription Loops:
  * Every onSnapshot subscription lives exclusively in this provider,
- * keyed ONLY on stable primitive dependencies,
+ * keyed ONLY on stable primitive dependencies (portal, myBillId, guestUid, staffAuthorized),
  * and always invokes every returned unsubscribe() during cleanup.
  */
 export function PortalDataProvider({
@@ -69,6 +72,7 @@ export function PortalDataProvider({
   children,
 }: PortalDataProviderProps) {
   const [rawCafe, setRawCafe] = useState<CafeDoc | null>(null);
+  const [cafeMissing, setCafeMissing] = useState<boolean>(false);
   const [cafePrivate, setCafePrivate] = useState<CafePrivateDoc | null>(null);
   const [cafePrivateLoaded, setCafePrivateLoaded] = useState<boolean>(false);
   const [staffAuthState, setStaffAuthState] = useState<StaffAuthSnapshot>(() => ({
@@ -79,7 +83,12 @@ export function PortalDataProvider({
     uid: IS_FIREBASE_LIVE ? null : 'local_preview_staff',
     email: IS_FIREBASE_LIVE ? null : 'local-preview@brewos.local',
   }));
-  const [guestUid, setGuestUid] = useState<string | null>(null);
+  const [guestUid, setGuestUid] = useState<string | null>(
+    IS_FIREBASE_LIVE ? null : 'local_guest_uid'
+  );
+  const [guestAuthReady, setGuestAuthReady] = useState<boolean>(
+    !IS_FIREBASE_LIVE
+  );
   const [online, setOnline] = useState<boolean>(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine
   );
@@ -131,32 +140,63 @@ export function PortalDataProvider({
     return () => unsub();
   }, []);
 
-  // Two-Tier Auth State Subscription (always fast, zero Firestore reads)
+  // Two-Tier Auth State Subscription
   useEffect(() => {
+    if (!IS_FIREBASE_LIVE) {
+      setStaffAuthState({
+        ready: true,
+        isLive: false,
+        isStaffAuthorized: true,
+        isAnonymous: false,
+        uid: 'local_preview_staff',
+        email: 'local-preview@brewos.local',
+      });
+      return;
+    }
     const unsub = subscribeStaffAuthState(setStaffAuthState);
     return () => unsub();
   }, []);
 
-  // Customer & Takeaway Portals: silently sign in anonymously (cached in IndexedDB)
+  // Customer & Takeaway Portals: silently sign in anonymously
   useEffect(() => {
     if (portal !== 'customer') return;
+    if (!IS_FIREBASE_LIVE) {
+      setGuestUid('local_guest_uid');
+      setGuestAuthReady(true);
+      return;
+    }
     let active = true;
-    void ensureGuestAnonymousAuth().then((uid) => {
-      if (active) setGuestUid(uid);
-    });
+    setGuestAuthReady(false);
+    void ensureGuestAnonymousAuth()
+      .then((uid) => {
+        if (active) {
+          setGuestUid(uid);
+          setGuestAuthReady(true);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setGuestAuthReady(true);
+        }
+      });
     return () => {
       active = false;
     };
   }, [portal]);
 
-  // Single-Document Public Cafe Catalog & Settings listener (1 read across entire app)
+  // Single-Document Public Cafe Catalog & Settings listener (1 read across entire portal)
   useEffect(() => {
     const unsubCafe = subscribeCafeDoc(
       (doc) => {
+        setCafeMissing(false);
         setRawCafe(doc);
       },
       (meta) => {
         setSnapshotMeta(meta);
+      },
+      () => {
+        setRawCafe(null);
+        setCafeMissing(true);
       }
     );
     return () => unsubCafe();
@@ -167,9 +207,11 @@ export function PortalDataProvider({
     applyBrandAccentCssVars(rawCafe?.settings?.brandAccentColor);
   }, [rawCafe?.settings?.brandAccentColor]);
 
-  // Isolated Staff-Only Private Doc (`cafes/default_cafe_private`) — NEVER subscribed in Customer Portal
+  // Isolated Staff-Only Private Doc — NEVER subscribed in Customer Portal
   const canReadPrivate =
-    (portal === 'admin' || portal === 'order') && staffAuthState.isStaffAuthorized;
+    (portal === 'admin' || portal === 'order') &&
+    staffAuthState.isStaffAuthorized &&
+    !cafeMissing;
 
   useEffect(() => {
     if (!canReadPrivate) {
@@ -184,7 +226,7 @@ export function PortalDataProvider({
     return () => unsubPriv();
   }, [canReadPrivate]);
 
-  // Smooth one-time migration from legacy public doc -> cafes/default_cafe_private on first Admin open
+  // Smooth one-time migration from legacy public doc -> private doc on first Admin open
   useEffect(() => {
     if (
       portal !== 'admin' ||
@@ -228,10 +270,10 @@ export function PortalDataProvider({
 
   // Portal-Scoped Live Listeners (Strict Rule 2 & Rule 4)
   useEffect(() => {
+    if (cafeMissing) return;
     const unsubs: Array<() => void> = [];
 
     if (portal === 'customer') {
-      // Clear non-customer state when switching portals
       setOpenKots([]);
       setOpenBills([]);
       setPendingTakeawayBills([]);
@@ -258,7 +300,6 @@ export function PortalDataProvider({
         unsubs.push(
           subscribeOpenKots((kots, addedIds, isInitial) => {
             setOpenKots(kots);
-            // Only trigger chime pulse for genuinely new KOTs after initial load
             if (!isInitial && addedIds.length > 0) {
               setNewKotPulse({ count: addedIds.length, timestamp: Date.now() });
             }
@@ -302,12 +343,13 @@ export function PortalDataProvider({
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [portal, myBillId, guestUid, staffAuthorized]);
+  }, [cafeMissing, portal, myBillId, guestUid, staffAuthorized]);
 
   // Quota Optimization + Firestore Rules: Customer KOT listener only runs while bill status is OPEN,
   // queried strictly by `where('guest_uid', '==', guestUid)` with client-side bill_id filtering.
   useEffect(() => {
     if (
+      cafeMissing ||
       portal !== 'customer' ||
       !myBillId ||
       !isMyBillOpen ||
@@ -328,7 +370,7 @@ export function PortalDataProvider({
     return () => {
       unsubKots();
     };
-  }, [portal, myBillId, isMyBillOpen, myBill?.status, guestUid]);
+  }, [cafeMissing, portal, myBillId, isMyBillOpen, myBill?.status, guestUid]);
 
   const syncHealth = useMemo<SyncHealthState>(
     () => ({
@@ -339,14 +381,21 @@ export function PortalDataProvider({
     [online, snapshotMeta.fromCache, snapshotMeta.hasPendingWrites]
   );
 
+  const seedMyBill = React.useCallback((bill: Bill) => {
+    setMyBill(bill);
+    setMyBillId(bill.bill_id);
+  }, []);
+
   return (
     <PortalDataContext.Provider
       value={{
         cafe,
+        cafeMissing,
         cafePrivate,
         cafePrivateLoaded,
         staffAuthState,
         guestUid,
+        guestAuthReady,
         syncHealth,
         myBill,
         myKots,
@@ -358,6 +407,7 @@ export function PortalDataProvider({
         newKotPulse,
         newPendingTakeawayPulse,
         setMyBillId,
+        seedMyBill,
         myBillId,
       }}
     >

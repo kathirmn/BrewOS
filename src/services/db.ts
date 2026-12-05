@@ -97,13 +97,49 @@ import {
   IS_FIREBASE_LIVE,
 } from './auth';
 
+import { clearAllBrewOsBrowserCaches } from '../utils/customerCache';
+
 export { FIREBASE_CONFIG, IS_FIREBASE_LIVE };
 
-const CAFE_DOC_ID = 'default_cafe';
-const CAFE_PRIVATE_DOC_ID = 'default_cafe_private';
-const COUNTERS_DOC_ID = 'default_cafe_counters';
-const LOCAL_STORE_KEY = 'brewos_local_db_v2';
+export const CAFE_DOC_ID = 'default_cafe';
+export const CAFE_PRIVATE_DOC_ID = 'default_cafe_private';
+export const CAFE_COUNTERS_DOC_ID = 'default_cafe_counters';
+export const LOCAL_STORE_KEY = 'brewos_local_db_v2';
+export const LOCAL_WIPED_FLAG_KEY = 'brewos_local_wiped_v1';
 const BROADCAST_CHANNEL_NAME = 'brewos_sync_channel_v2';
+
+export type RootCollectionName =
+  | 'bills'
+  | 'kots'
+  | 'serviceRequests'
+  | 'dailySummaries'
+  | 'customers'
+  | 'expenses'
+  | 'auditLogs';
+
+export function isEffectiveFirebaseLive(): boolean {
+  return IS_FIREBASE_LIVE;
+}
+
+export function tenantCafeDocRef(db: Firestore) {
+  return doc(db, 'cafes', CAFE_DOC_ID);
+}
+
+export function tenantPrivateDocRef(db: Firestore) {
+  return doc(db, 'cafes', CAFE_PRIVATE_DOC_ID);
+}
+
+export function tenantCountersDocRef(db: Firestore) {
+  return doc(db, 'cafes', CAFE_COUNTERS_DOC_ID);
+}
+
+export function tenantColRef(db: Firestore, name: RootCollectionName) {
+  return collection(db, name);
+}
+
+export function tenantDocRef(db: Firestore, name: RootCollectionName, docId: string) {
+  return doc(db, name, docId);
+}
 
 // ============================================================================
 // Telemetry (Rule 7: Live Read/Write Diagnostics Counter)
@@ -158,7 +194,7 @@ export function getTelemetrySnapshot(): DbTelemetry {
 // ============================================================================
 let firestoreInstance: Firestore | null = null;
 
-function getFirestoreDb(): Firestore {
+export function getFirestoreDb(): Firestore {
   if (firestoreInstance) return firestoreInstance;
   const app = getFirebaseAppSingleton();
   firestoreInstance = initializeFirestore(app, {
@@ -170,7 +206,7 @@ function getFirestoreDb(): Firestore {
 }
 
 // ============================================================================
-// Local Preview Mode Engine (localStorage + BroadcastChannel)
+// Local Preview Mode Engine (localStorage + BroadcastChannel, Single Cafe)
 // ============================================================================
 const localSubscribers = new Set<() => void>();
 let broadcastChannel: BroadcastChannel | null = null;
@@ -184,24 +220,46 @@ if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
-    if (event.key === LOCAL_STORE_KEY) {
+    if (event.key === LOCAL_STORE_KEY || event.key === LOCAL_WIPED_FLAG_KEY) {
       localSubscribers.forEach((cb) => cb());
     }
   });
 }
 
-function readLocalStore(): LocalStoreSnapshot {
-  if (typeof window === 'undefined') return createInitialLocalPreviewStore();
+export function isLocalStoreWiped(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(LOCAL_WIPED_FLAG_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markLocalStoreWiped(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    clearAllBrewOsBrowserCaches();
+    window.localStorage.removeItem(LOCAL_STORE_KEY);
+    window.localStorage.setItem(LOCAL_WIPED_FLAG_KEY, '1');
+    localSubscribers.forEach((cb) => cb());
+    broadcastChannel?.postMessage({ type: 'SYNC', ts: Date.now() });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readLocalStore(): LocalStoreSnapshot {
+  if (typeof window === 'undefined') return createInitialLocalPreviewStore(CAFE_DOC_ID);
   try {
     const raw = window.localStorage.getItem(LOCAL_STORE_KEY);
     if (!raw) {
-      const seeded = createInitialLocalPreviewStore();
+      const seeded = createInitialLocalPreviewStore(CAFE_DOC_ID);
       window.localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(seeded));
       return seeded;
     }
     const parsed = JSON.parse(raw) as LocalStoreSnapshot;
     if (!parsed.cafe || !Array.isArray(parsed.cafe.menuItems)) {
-      const seeded = createInitialLocalPreviewStore();
+      const seeded = createInitialLocalPreviewStore(CAFE_DOC_ID);
       window.localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(seeded));
       return seeded;
     }
@@ -222,12 +280,16 @@ function readLocalStore(): LocalStoreSnapshot {
       parsed.customers = {};
     }
 
-    // Auto-hydrate 7-day fake order dataset if an older Local Preview cache lacks BOS-DEMO-* bills
-    if (!parsed.bills.some((b) => b.bill_id.startsWith('BOS-DEMO-'))) {
+    // Hydrate 7-day preview dataset if absent on initial preview store
+    if (
+      !parsed.bills.some((b) => b.bill_id.startsWith('BOS-DEMO-')) &&
+      parsed.cafe.menuItems.length > 0 &&
+      parsed.lastBillNumber !== 1000
+    ) {
       const demo = buildSevenDayDemoDataset(parsed.cafe.menuItems);
       const existingBillIds = new Set(parsed.bills.map((b) => b.bill_id));
       for (const b of demo.bills) {
-        if (!existingBillIds.has(b.bill_id)) parsed.bills.push(b);
+        if (!existingBillIds.has(b.bill_id)) parsed.bills.push({ ...b, cafe_id: CAFE_DOC_ID });
       }
       const existingLogIds = new Set(parsed.auditLogs.map((l) => l.log_id));
       for (const l of demo.auditLogs) {
@@ -248,13 +310,13 @@ function readLocalStore(): LocalStoreSnapshot {
 
     return parsed;
   } catch {
-    const seeded = createInitialLocalPreviewStore();
-    return seeded;
+    return createInitialLocalPreviewStore(CAFE_DOC_ID);
   }
 }
 
-function writeLocalStore(next: LocalStoreSnapshot): void {
+export function writeLocalStore(next: LocalStoreSnapshot): void {
   if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(LOCAL_WIPED_FLAG_KEY);
   window.localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(next));
   localSubscribers.forEach((cb) => cb());
   broadcastChannel?.postMessage({ type: 'SYNC', ts: Date.now() });
@@ -271,7 +333,7 @@ function subscribeLocalChannel(listener: () => void): Unsubscribe {
 
 export function resetLocalPreviewData(): void {
   if (IS_FIREBASE_LIVE) return;
-  const fresh = createInitialLocalPreviewStore();
+  const fresh = createInitialLocalPreviewStore(CAFE_DOC_ID);
   writeLocalStore(fresh);
 }
 
@@ -429,11 +491,23 @@ function buildFirestoreBillSummaryMergePayload(
 // ============================================================================
 export function subscribeCafeDoc(
   onData: (cafe: CafeDoc) => void,
-  onMeta?: (meta: { fromCache: boolean; hasPendingWrites: boolean }) => void
+  onMeta?: (meta: { fromCache: boolean; hasPendingWrites: boolean }) => void,
+  onMissing?: () => void
 ): Unsubscribe {
   if (!IS_FIREBASE_LIVE) {
     let lastUpdatedAt = -1;
+    let lastWiped = false;
     const notify = () => {
+      if (isLocalStoreWiped()) {
+        if (!lastWiped) {
+          lastWiped = true;
+          lastUpdatedAt = -1;
+          onMissing?.();
+          onMeta?.({ fromCache: false, hasPendingWrites: false });
+        }
+        return;
+      }
+      lastWiped = false;
       const store = readLocalStore();
       if (store.cafe.updated_at !== lastUpdatedAt) {
         lastUpdatedAt = store.cafe.updated_at;
@@ -447,36 +521,24 @@ export function subscribeCafeDoc(
   }
 
   const db = getFirestoreDb();
-  const ref = doc(db, 'cafes', CAFE_DOC_ID);
+  const ref = tenantCafeDocRef(db);
   trackListenerDelta(1);
-  let seededOnce = false;
   let lastDataHash = '';
 
   const unsub = onSnapshot(
     ref,
     { includeMetadataChanges: true },
-    async (snap) => {
+    (snap) => {
       onMeta?.({
         fromCache: snap.metadata.fromCache,
         hasPendingWrites: snap.metadata.hasPendingWrites,
       });
 
       if (!snap.exists()) {
-        const seed = sanitizeForFirestore(createInitialCafeDoc());
-        if (!seededOnce) {
-          seededOnce = true;
-          try {
-            // Only staff can write cafes/default_cafe; ignore guest permission denials gracefully
-            await setDoc(ref, seed);
-            trackWrites(1);
-          } catch {
-            // Expected when an unauthenticated guest loads before initial staff seed
-          }
-        }
-        if (lastDataHash !== '__seed__') {
-          lastDataHash = '__seed__';
-          trackReads(1);
-          onData(seed);
+        // Confirmed behavior: keep DB empty after Complete Wipe until re-seeded in /superadmin
+        if (lastDataHash !== '__missing__') {
+          lastDataHash = '__missing__';
+          onMissing?.();
         }
         return;
       }
@@ -502,7 +564,7 @@ export function subscribeCafeDoc(
 
 /**
  * Staff-Only Private Configuration (`cafes/default_cafe_private`):
- * Stores hashed staff PINs (`staffAuth`) and `ownerWhatsappNumber` strictly off the public cafe doc.
+ * Stores hashed staff PINs (`staffAuth`) and `ownerWhatsappNumber`.
  * NEVER subscribed inside Customer Portal.
  */
 export function subscribeCafePrivateDoc(
@@ -511,6 +573,13 @@ export function subscribeCafePrivateDoc(
   if (!IS_FIREBASE_LIVE) {
     let lastHash = '';
     const notify = () => {
+      if (isLocalStoreWiped()) {
+        if (lastHash !== '__wiped__') {
+          lastHash = '__wiped__';
+          onData(null);
+        }
+        return;
+      }
       const store = readLocalStore();
       const priv = store.cafePrivate ?? {
         staffAuth: store.cafe.settings?.staffAuth || { authVersion: 1 },
@@ -528,7 +597,7 @@ export function subscribeCafePrivateDoc(
   }
 
   const db = getFirestoreDb();
-  const ref = doc(db, 'cafes', CAFE_PRIVATE_DOC_ID);
+  const ref = tenantPrivateDocRef(db);
   trackListenerDelta(1);
 
   const unsub = onSnapshot(
@@ -553,6 +622,7 @@ export async function updateCafePrivateDoc(
   partial: Partial<CafePrivateDoc>
 ): Promise<void> {
   const updated_at = Date.now();
+
   if (!IS_FIREBASE_LIVE) {
     const store = readLocalStore();
     store.cafePrivate = {
@@ -566,7 +636,7 @@ export async function updateCafePrivateDoc(
   }
 
   const db = getFirestoreDb();
-  const ref = doc(db, 'cafes', CAFE_PRIVATE_DOC_ID);
+  const ref = tenantPrivateDocRef(db);
   await setDoc(ref, sanitizeForFirestore({ ...partial, updated_at }), {
     merge: true,
   });
@@ -628,7 +698,7 @@ export async function migrateLegacyPrivateConfigIfNeeded(
 
   const now = Date.now();
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.cafePrivate = {
       staffAuth: nextStaffAuth,
@@ -653,7 +723,7 @@ export async function migrateLegacyPrivateConfigIfNeeded(
   const db = getFirestoreDb();
   const batch = writeBatch(db);
   batch.set(
-    doc(db, 'cafes', CAFE_PRIVATE_DOC_ID),
+    tenantPrivateDocRef(db),
     sanitizeForFirestore({
       staffAuth: nextStaffAuth,
       ownerWhatsappNumber: nextOwnerWhatsapp,
@@ -663,7 +733,7 @@ export async function migrateLegacyPrivateConfigIfNeeded(
   );
 
   // Strip sensitive fields from public cafes/default_cafe
-  batch.update(doc(db, 'cafes', CAFE_DOC_ID), {
+  batch.update(tenantCafeDocRef(db), {
     'settings.staffAuth': deleteField(),
     'settings.ownerWhatsappNumber': deleteField(),
     'settings.ownerPin': '',
@@ -692,7 +762,7 @@ export async function updateCafeDoc(partial: Partial<CafeDoc>): Promise<void> {
     safePartial = { ...partial, settings: cleanedSettings };
   }
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.cafe = {
       ...store.cafe,
@@ -705,7 +775,7 @@ export async function updateCafeDoc(partial: Partial<CafeDoc>): Promise<void> {
   }
 
   const db = getFirestoreDb();
-  const ref = doc(db, 'cafes', CAFE_DOC_ID);
+  const ref = tenantCafeDocRef(db);
   await updateDoc(ref, sanitizeForFirestore({ ...safePartial, updated_at }));
   trackWrites(1);
 }
@@ -730,7 +800,7 @@ export function subscribeBillById(
   billId: string,
   onData: (bill: Bill | null) => void
 ): Unsubscribe {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     let lastHash = '';
     const notify = () => {
       const store = readLocalStore();
@@ -747,7 +817,7 @@ export function subscribeBillById(
   }
 
   const db = getFirestoreDb();
-  const ref = doc(db, 'bills', billId);
+  const ref = tenantDocRef(db, 'bills', billId);
   trackListenerDelta(1);
   const unsub = onSnapshot(
     ref,
@@ -777,7 +847,7 @@ export function subscribeKotsByBillId(
   onData: (kots: KOT[]) => void,
   guestUid?: string | null
 ): Unsubscribe {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     let lastHash = '';
     const notify = () => {
       const store = readLocalStore();
@@ -803,7 +873,7 @@ export function subscribeKotsByBillId(
   }
 
   const q = query(
-    collection(db, 'kots'),
+    tenantColRef(db, 'kots'),
     where('guest_uid', '==', effectiveUid)
   );
   trackListenerDelta(1);
@@ -831,7 +901,7 @@ export function subscribeKotsByBillId(
 export function subscribeOpenKots(
   onData: (kots: KOT[], addedIds: string[], isInitial: boolean) => void
 ): Unsubscribe {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     let isInitial = true;
     let knownIds = new Set<string>();
     let lastHash = '';
@@ -858,7 +928,7 @@ export function subscribeOpenKots(
 
   const db = getFirestoreDb();
   const q = query(
-    collection(db, 'kots'),
+    tenantColRef(db, 'kots'),
     where('status', 'in', ['PENDING', 'PREPARING'])
   );
   let isInitial = true;
@@ -889,7 +959,7 @@ export function subscribeOpenKots(
 export function subscribeOpenBills(
   onData: (bills: Bill[], addedPendingIds: string[], isInitial: boolean) => void
 ): Unsubscribe {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     let isInitial = true;
     let knownPendingIds = new Set<string>();
     let lastHash = '';
@@ -917,7 +987,7 @@ export function subscribeOpenBills(
 
   const db = getFirestoreDb();
   const q = query(
-    collection(db, 'bills'),
+    tenantColRef(db, 'bills'),
     where('status', 'in', ['OPEN', 'PENDING_APPROVAL'])
   );
   let isInitial = true;
@@ -946,7 +1016,7 @@ export function subscribeOpenBills(
 export function subscribeUnresolvedServiceRequests(
   onData: (requests: ServiceRequest[]) => void
 ): Unsubscribe {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     let lastHash = '';
     const notify = () => {
       const store = readLocalStore();
@@ -966,7 +1036,7 @@ export function subscribeUnresolvedServiceRequests(
 
   const db = getFirestoreDb();
   const q = query(
-    collection(db, 'serviceRequests'),
+    tenantColRef(db, 'serviceRequests'),
     where('resolved', '==', false)
   );
   trackListenerDelta(1);
@@ -988,31 +1058,61 @@ export function subscribeUnresolvedServiceRequests(
 // ============================================================================
 export function getSavedTableBillId(tableId: string): string | null {
   if (typeof window === 'undefined') return null;
-  return window.localStorage.getItem(`brewos_bill_${tableId}`);
+  return (
+    window.localStorage.getItem(`brewos_bill_${tableId}`) ||
+    window.localStorage.getItem(`brewos_default_cafe_bill_${tableId}`)
+  );
 }
 
 export function setSavedTableBillId(tableId: string, billId: string | null): void {
   if (typeof window === 'undefined') return;
+  const key = `brewos_bill_${tableId}`;
   if (billId) {
-    window.localStorage.setItem(`brewos_bill_${tableId}`, billId);
+    window.localStorage.setItem(key, billId);
   } else {
-    window.localStorage.removeItem(`brewos_bill_${tableId}`);
+    window.localStorage.removeItem(key);
+    window.localStorage.removeItem(`brewos_default_cafe_bill_${tableId}`);
   }
 }
 
 export async function getBillOnce(billId: string): Promise<Bill | null> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     trackReads(1);
     return store.bills.find((b) => b.bill_id === billId) ?? null;
   }
   try {
     const db = getFirestoreDb();
-    const snap = await getDoc(doc(db, 'bills', billId));
+    const snap = await getDoc(tenantDocRef(db, 'bills', billId));
     trackReads(1);
     return snap.exists() ? (snap.data() as Bill) : null;
   } catch {
     return null;
+  }
+}
+
+export async function fetchBillOnceStrict(
+  billId: string
+): Promise<
+  | { status: 'FOUND'; bill: Bill }
+  | { status: 'NOT_FOUND' }
+  | { status: 'ERROR' }
+> {
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    trackReads(1);
+    const found = store.bills.find((b) => b.bill_id === billId);
+    return found ? { status: 'FOUND', bill: found } : { status: 'NOT_FOUND' };
+  }
+  try {
+    const db = getFirestoreDb();
+    const snap = await getDoc(tenantDocRef(db, 'bills', billId));
+    trackReads(1);
+    return snap.exists()
+      ? { status: 'FOUND', bill: snap.data() as Bill }
+      : { status: 'NOT_FOUND' };
+  } catch {
+    return { status: 'ERROR' };
   }
 }
 
@@ -1040,7 +1140,7 @@ export async function recoverCustomerSession(
   const normalizedPhone = customerPhone.replace(/\D/g, '');
   if (!normalizedPhone) return null;
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const openOnTable = await fetchOpenBillsForTableOnce(tableId);
     const matched = openOnTable.find(
       (b) => b.customer_phone.replace(/\D/g, '') === normalizedPhone
@@ -1057,7 +1157,7 @@ export async function recoverCustomerSession(
 
   try {
     const db = getFirestoreDb();
-    const q = query(collection(db, 'bills'), where('guest_uid', '==', uid));
+    const q = query(tenantColRef(db, 'bills'), where('guest_uid', '==', uid));
     const snap = await getDocs(q);
     trackReads(Math.max(1, snap.size));
     const matched = snap.docs
@@ -1077,7 +1177,7 @@ export async function recoverCustomerSession(
 
 /** On-Demand Fetch for Staff Order Portal Assisted Ordering */
 export async function fetchOpenBillsForTableOnce(tableId: string): Promise<Bill[]> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const list = store.bills
       .filter((b) => b.table_id === tableId && b.status === 'OPEN')
@@ -1088,7 +1188,7 @@ export async function fetchOpenBillsForTableOnce(tableId: string): Promise<Bill[
 
   const db = getFirestoreDb();
   const q = query(
-    collection(db, 'bills'),
+    tenantColRef(db, 'bills'),
     where('table_id', '==', tableId),
     where('status', '==', 'OPEN')
   );
@@ -1111,7 +1211,7 @@ export async function findActiveOnlineTakeawayForPhoneOnce(
   const phone10 = normalize10DigitPhone(phoneRaw);
   if (!phone10) return null;
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const matched = store.bills.find(
       (b) =>
@@ -1128,7 +1228,7 @@ export async function findActiveOnlineTakeawayForPhoneOnce(
 
   try {
     const db = getFirestoreDb();
-    const q = query(collection(db, 'bills'), where('guest_uid', '==', uid));
+    const q = query(tenantColRef(db, 'bills'), where('guest_uid', '==', uid));
     const snap = await getDocs(q);
     trackReads(Math.max(1, snap.size));
     const matched = snap.docs
@@ -1158,7 +1258,7 @@ export async function fetchArchivedBillsPage(
   pageSize = 50,
   cursor: QueryDocumentSnapshot<DocumentData> | number | null = null
 ): Promise<PaginatedResult<Bill>> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const paid = store.bills
       .filter((b) => b.status === 'PAID')
@@ -1177,13 +1277,13 @@ export async function fetchArchivedBillsPage(
   const baseQuery =
     cursor && typeof cursor !== 'number'
       ? query(
-          collection(db, 'bills'),
+          tenantColRef(db, 'bills'),
           where('status', '==', 'PAID'),
           startAfter(cursor),
           limit(pageSize)
         )
       : query(
-          collection(db, 'bills'),
+          tenantColRef(db, 'bills'),
           where('status', '==', 'PAID'),
           limit(pageSize)
         );
@@ -1203,7 +1303,7 @@ export async function fetchAuditLogsPage(
   pageSize = 50,
   cursor: QueryDocumentSnapshot<DocumentData> | number | null = null
 ): Promise<PaginatedResult<AuditLog>> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const sorted = [...store.auditLogs].sort((a, b) => b.created_at - a.created_at);
     const offset = typeof cursor === 'number' ? cursor : 0;
@@ -1219,8 +1319,8 @@ export async function fetchAuditLogsPage(
   const db = getFirestoreDb();
   const baseQuery =
     cursor && typeof cursor !== 'number'
-      ? query(collection(db, 'auditLogs'), startAfter(cursor), limit(pageSize))
-      : query(collection(db, 'auditLogs'), limit(pageSize));
+      ? query(tenantColRef(db, 'auditLogs'), startAfter(cursor), limit(pageSize))
+      : query(tenantColRef(db, 'auditLogs'), limit(pageSize));
   const snap = await getDocs(baseQuery);
   trackReads(Math.max(1, snap.size));
   const items = snap.docs
@@ -1238,7 +1338,7 @@ export async function fetchAuditLogsPage(
  * Filters by local calendar day client-side so IST midnight resets accurately.
  */
 export async function fetchAllPaidBillsForReportOnce(maxLimit = 500): Promise<Bill[]> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const paid = store.bills
       .filter((b) => b.status === 'PAID')
@@ -1249,7 +1349,7 @@ export async function fetchAllPaidBillsForReportOnce(maxLimit = 500): Promise<Bi
 
   const db = getFirestoreDb();
   const q = query(
-    collection(db, 'bills'),
+    tenantColRef(db, 'bills'),
     where('status', '==', 'PAID'),
     limit(maxLimit)
   );
@@ -1261,7 +1361,7 @@ export async function fetchAllPaidBillsForReportOnce(maxLimit = 500): Promise<Bi
 }
 
 export async function fetchAuditLogsForReportOnce(maxLimit = 250): Promise<AuditLog[]> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const logs = [...store.auditLogs].sort((a, b) => b.created_at - a.created_at);
     trackReads(Math.max(1, logs.length));
@@ -1269,7 +1369,7 @@ export async function fetchAuditLogsForReportOnce(maxLimit = 250): Promise<Audit
   }
 
   const db = getFirestoreDb();
-  const q = query(collection(db, 'auditLogs'), limit(maxLimit));
+  const q = query(tenantColRef(db, 'auditLogs'), limit(maxLimit));
   const snap = await getDocs(q);
   trackReads(Math.max(1, snap.size));
   return snap.docs
@@ -1286,7 +1386,7 @@ export async function fetchDailySummariesRangeOnce(
   startDate: string,
   endDate: string
 ): Promise<DailySummaryDoc[]> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const list = Object.values(store.dailySummaries || {})
       .filter((d) => d.date >= startDate && d.date <= endDate)
@@ -1297,7 +1397,7 @@ export async function fetchDailySummariesRangeOnce(
 
   const db = getFirestoreDb();
   const q = query(
-    collection(db, 'dailySummaries'),
+    tenantColRef(db, 'dailySummaries'),
     where('date', '>=', startDate),
     where('date', '<=', endDate)
   );
@@ -1323,7 +1423,7 @@ export async function fetchTodayDailySummaryOnce(): Promise<DailySummaryDoc | nu
     return cachedTodaySummaryDoc;
   }
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const docData = store.dailySummaries?.[today] ?? null;
     trackReads(1);
@@ -1335,7 +1435,7 @@ export async function fetchTodayDailySummaryOnce(): Promise<DailySummaryDoc | nu
 
   try {
     const db = getFirestoreDb();
-    const snap = await getDoc(doc(db, 'dailySummaries', today));
+    const snap = await getDoc(tenantDocRef(db, 'dailySummaries', today));
     trackReads(1);
     const docData = snap.exists() ? (snap.data() as DailySummaryDoc) : null;
     cachedTodaySummaryDate = today;
@@ -1354,7 +1454,7 @@ export async function fetchTodayDailySummaryOnce(): Promise<DailySummaryDoc | nu
 export async function fetchTopCustomersOnce(
   maxLimit = 150
 ): Promise<CustomerProfileDoc[]> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const list = Object.values(store.customers || {})
       .sort((a, b) => b.totalSpend - a.totalSpend)
@@ -1365,7 +1465,7 @@ export async function fetchTopCustomersOnce(
 
   const db = getFirestoreDb();
   const q = query(
-    collection(db, 'customers'),
+    tenantColRef(db, 'customers'),
     orderBy('totalSpend', 'desc'),
     limit(maxLimit)
   );
@@ -1380,7 +1480,7 @@ export async function fetchTopCustomersOnce(
  * Automatically falls back to legacy `status == 'PAID'` scan filtered client-side if no bills have `paid_month` yet.
  */
 export async function fetchPaidBillsForMonthOnce(monthKey: string): Promise<Bill[]> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const matched = store.bills
       .filter((b) => {
@@ -1395,7 +1495,7 @@ export async function fetchPaidBillsForMonthOnce(monthKey: string): Promise<Bill
 
   const db = getFirestoreDb();
   const primarySnap = await getDocs(
-    query(collection(db, 'bills'), where('paid_month', '==', monthKey))
+    query(tenantColRef(db, 'bills'), where('paid_month', '==', monthKey))
   );
   trackReads(Math.max(1, primarySnap.size));
   const byId = new Map<string, Bill>();
@@ -1407,7 +1507,7 @@ export async function fetchPaidBillsForMonthOnce(monthKey: string): Promise<Bill
   // Fallback for pre-Batch-3 historical bills lacking `paid_month`
   if (byId.size === 0) {
     const fallbackSnap = await getDocs(
-      query(collection(db, 'bills'), where('status', '==', 'PAID'), limit(500))
+      query(tenantColRef(db, 'bills'), where('status', '==', 'PAID'), limit(500))
     );
     trackReads(Math.max(1, fallbackSnap.size));
     fallbackSnap.docs.forEach((d) => {
@@ -1501,7 +1601,7 @@ export async function backfillPastBillsIntoSummariesOnce(maxBills = 500): Promis
     applyVoidToDailySummary(summary, log.item_amount || 0);
   }
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     for (const [dk, docData] of summaryMap.entries()) {
       // Preserve existing kotStats if present locally so SLA isn't zeroed out on re-sync
@@ -1551,7 +1651,7 @@ export async function backfillPastBillsIntoSummariesOnce(maxBills = 500): Promis
     const { kotStats: _unusedKotStats, ...restSummary } = docData;
     void _unusedKotStats;
     currentBatch.set(
-      doc(db, 'dailySummaries', dk),
+      tenantDocRef(db, 'dailySummaries', dk),
       sanitizeForFirestore(restSummary),
       { merge: true }
     );
@@ -1561,7 +1661,7 @@ export async function backfillPastBillsIntoSummariesOnce(maxBills = 500): Promis
 
   for (const [phone10, cust] of customerMap.entries()) {
     currentBatch.set(
-      doc(db, 'customers', phone10),
+      tenantDocRef(db, 'customers', phone10),
       sanitizeForFirestore(cust),
       { merge: true }
     );
@@ -1570,7 +1670,7 @@ export async function backfillPastBillsIntoSummariesOnce(maxBills = 500): Promis
   }
 
   for (const legacyBill of billsMissingMonth) {
-    currentBatch.update(doc(db, 'bills', legacyBill.bill_id), {
+    currentBatch.update(tenantDocRef(db, 'bills', legacyBill.bill_id), {
       paid_month: legacyBill.paid_month,
     });
     opsInBatch += 1;
@@ -1600,7 +1700,7 @@ export async function seedSevenDaySampleOrdersOnce(menuItems?: MenuItem[]): Prom
   customersSeeded: number;
   voidsSeeded: number;
 }> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const demo = buildSevenDayDemoDataset(menuItems || store.cafe.menuItems);
 
@@ -1644,7 +1744,7 @@ export async function seedSevenDaySampleOrdersOnce(menuItems?: MenuItem[]): Prom
   const db = getFirestoreDb();
   let activeMenu = menuItems;
   if (!activeMenu) {
-    const cafeSnap = await getDoc(doc(db, 'cafes', CAFE_DOC_ID));
+    const cafeSnap = await getDoc(tenantCafeDocRef(db));
     trackReads(1);
     activeMenu = cafeSnap.exists() ? (cafeSnap.data() as CafeDoc).menuItems : undefined;
   }
@@ -1664,19 +1764,19 @@ export async function seedSevenDaySampleOrdersOnce(menuItems?: MenuItem[]): Prom
   };
 
   for (const bill of demo.bills) {
-    batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(bill));
+    batch.set(tenantDocRef(db, 'bills', bill.bill_id), sanitizeForFirestore(bill));
     ops += 1;
     await commitIfNeeded();
   }
 
   for (const log of demo.auditLogs) {
-    batch.set(doc(db, 'auditLogs', log.log_id), sanitizeForFirestore(log));
+    batch.set(tenantDocRef(db, 'auditLogs', log.log_id), sanitizeForFirestore(log));
     ops += 1;
     await commitIfNeeded();
   }
 
   for (const [phone, cust] of Object.entries(demo.missingRegularCustomers)) {
-    batch.set(doc(db, 'customers', phone), sanitizeForFirestore(cust), { merge: true });
+    batch.set(tenantDocRef(db, 'customers', phone), sanitizeForFirestore(cust), { merge: true });
     ops += 1;
     await commitIfNeeded();
   }
@@ -1690,14 +1790,14 @@ export async function seedSevenDaySampleOrdersOnce(menuItems?: MenuItem[]): Prom
   let postOps = 0;
   for (const [dk, demoSum] of Object.entries(demo.dailySummaries)) {
     postBatch.set(
-      doc(db, 'dailySummaries', dk),
+      tenantDocRef(db, 'dailySummaries', dk),
       { kotStats: sanitizeForFirestore(demoSum.kotStats) },
       { merge: true }
     );
     postOps += 1;
   }
   for (const [phone, cust] of Object.entries(demo.missingRegularCustomers)) {
-    postBatch.set(doc(db, 'customers', phone), sanitizeForFirestore(cust), { merge: true });
+    postBatch.set(tenantDocRef(db, 'customers', phone), sanitizeForFirestore(cust), { merge: true });
     postOps += 1;
   }
   if (postOps > 0) {
@@ -1726,7 +1826,7 @@ export async function seedSevenDaySampleOrdersOnce(menuItems?: MenuItem[]): Prom
 export async function allocateTakeawayTokenAtomic(): Promise<string> {
   const today = getLocalDateKey();
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const baseDate = store.takeawayTokenDate ?? store.cafe.takeawayTokenDate;
     const baseNum =
@@ -1743,8 +1843,8 @@ export async function allocateTakeawayTokenAtomic(): Promise<string> {
   }
 
   const db = getFirestoreDb();
-  const counterRef = doc(db, 'cafes', COUNTERS_DOC_ID);
-  const cafeRef = doc(db, 'cafes', CAFE_DOC_ID);
+  const counterRef = tenantCountersDocRef(db);
+  const cafeRef = tenantCafeDocRef(db);
   let extraSeedRead = 0;
 
   const nextNum = await runTransaction(db, async (tx) => {
@@ -1796,7 +1896,7 @@ export async function allocateTakeawayTokenAtomic(): Promise<string> {
  * so incrementing bill numbers causes ZERO fan-out reads to connected customers or tablets.
  */
 export async function allocateSequentialBillNumberAtomic(): Promise<string> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const prevNum = Math.max(1000, Number(store.lastBillNumber) || 1000);
     const nextNum = prevNum + 1;
@@ -1807,7 +1907,7 @@ export async function allocateSequentialBillNumberAtomic(): Promise<string> {
   }
 
   const db = getFirestoreDb();
-  const counterRef = doc(db, 'cafes', COUNTERS_DOC_ID);
+  const counterRef = tenantCountersDocRef(db);
   const nextNum = await runTransaction(db, async (tx) => {
     const snap = await tx.get(counterRef);
     const rawLast = snap.exists()
@@ -1840,7 +1940,7 @@ export async function allocateGstInvoiceNumberAtomic(
 ): Promise<string> {
   const fyKey = getIndianFinancialYearKey(timestamp);
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const nextSeq =
       store.invoiceFy === fyKey
@@ -1854,7 +1954,7 @@ export async function allocateGstInvoiceNumberAtomic(
   }
 
   const db = getFirestoreDb();
-  const counterRef = doc(db, 'cafes', COUNTERS_DOC_ID);
+  const counterRef = tenantCountersDocRef(db);
   const allocated = await runTransaction(db, async (tx) => {
     const snap = await tx.get(counterRef);
     const data = snap.exists()
@@ -2125,7 +2225,7 @@ export async function placeOrderAtomic(
     ? normalize10DigitPhone(bill.customer_phone)
     : null;
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const idx = store.bills.findIndex((b) => b.bill_id === bill.bill_id);
     if (idx >= 0) {
@@ -2178,7 +2278,7 @@ export async function placeOrderAtomic(
   const db = getFirestoreDb();
   let prepaidCustomerKind: 'NEW' | 'REPEAT' | 'WALKIN' = 'WALKIN';
   if (params.prepaidUpi && !existingBill && prepaidPhone10) {
-    const custSnap = await getDoc(doc(db, 'customers', prepaidPhone10));
+    const custSnap = await getDoc(tenantDocRef(db, 'customers', prepaidPhone10));
     trackReads(1);
     const existingCust = custSnap.exists()
       ? (custSnap.data() as CustomerProfileDoc)
@@ -2188,15 +2288,15 @@ export async function placeOrderAtomic(
   }
 
   const batch = writeBatch(db);
-  batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(bill));
+  batch.set(tenantDocRef(db, 'bills', bill.bill_id), sanitizeForFirestore(bill));
   for (const kot of createdKots) {
-    batch.set(doc(db, 'kots', kot.kot_id), sanitizeForFirestore(kot));
+    batch.set(tenantDocRef(db, 'kots', kot.kot_id), sanitizeForFirestore(kot));
   }
 
   let extraWrites = 0;
   if (params.prepaidUpi && !existingBill) {
     batch.set(
-      doc(db, 'dailySummaries', prepaidDateKey),
+      tenantDocRef(db, 'dailySummaries', prepaidDateKey),
       buildFirestoreBillSummaryMergePayload(
         prepaidDateKey,
         bill,
@@ -2216,7 +2316,7 @@ export async function placeOrderAtomic(
       if (prepaidCustomerKind === 'NEW') {
         custPayload.firstVisitAt = now;
       }
-      batch.set(doc(db, 'customers', prepaidPhone10), custPayload, {
+      batch.set(tenantDocRef(db, 'customers', prepaidPhone10), custPayload, {
         merge: true,
       });
       extraWrites += 1;
@@ -2236,7 +2336,7 @@ export async function updateKotStatus(
   const finished_at = status === 'FINISHED' ? Date.now() : null;
   const todayKey = getLocalDateKey(finished_at || Date.now());
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const targetKot = store.kots.find((k) => k.kot_id === kotId);
     const shouldRollup =
@@ -2265,7 +2365,7 @@ export async function updateKotStatus(
     let alreadyFinished = kotMeta?.status === 'FINISHED';
 
     if (!station || !createdAt) {
-      const snap = await getDoc(doc(db, 'kots', kotId));
+      const snap = await getDoc(tenantDocRef(db, 'kots', kotId));
       trackReads(1);
       if (snap.exists()) {
         const data = snap.data() as KOT;
@@ -2276,7 +2376,7 @@ export async function updateKotStatus(
     }
 
     const batch = writeBatch(db);
-    batch.update(doc(db, 'kots', kotId), { status, finished_at });
+    batch.update(tenantDocRef(db, 'kots', kotId), { status, finished_at });
 
     let writes = 1;
     if (!alreadyFinished && station && createdAt) {
@@ -2295,7 +2395,7 @@ export async function updateKotStatus(
               kitchenBreaches: increment(breached),
             };
       batch.set(
-        doc(db, 'dailySummaries', todayKey),
+        tenantDocRef(db, 'dailySummaries', todayKey),
         {
           date: todayKey,
           dayOfWeek: getDayOfWeekFromDateKey(todayKey),
@@ -2311,7 +2411,7 @@ export async function updateKotStatus(
     return;
   }
 
-  await updateDoc(doc(db, 'kots', kotId), { status, finished_at });
+  await updateDoc(tenantDocRef(db, 'kots', kotId), { status, finished_at });
   trackWrites(1);
 }
 
@@ -2367,7 +2467,7 @@ export async function settleBillAtomic(
     paid_month: paidMonth,
   };
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const wasAlreadyPaid =
       store.bills.find((b) => b.bill_id === bill.bill_id)?.status === 'PAID';
@@ -2425,12 +2525,12 @@ export async function settleBillAtomic(
 
   const db = getFirestoreDb();
   const openKotsQuery = query(
-    collection(db, 'kots'),
+    tenantColRef(db, 'kots'),
     where('bill_id', '==', bill.bill_id)
   );
   const [kotSnap, custSnap] = await Promise.all([
     getDocs(openKotsQuery),
-    phone10 ? getDoc(doc(db, 'customers', phone10)) : Promise.resolve(null),
+    phone10 ? getDoc(tenantDocRef(db, 'customers', phone10)) : Promise.resolve(null),
   ]);
   trackReads(Math.max(1, kotSnap.size) + (phone10 ? 1 : 0));
 
@@ -2445,7 +2545,7 @@ export async function settleBillAtomic(
   }
 
   const batch = writeBatch(db);
-  batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
+  batch.set(tenantDocRef(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
   let kotWrites = 0;
   kotSnap.docs.forEach((kd) => {
     const kot = kd.data() as KOT;
@@ -2457,7 +2557,7 @@ export async function settleBillAtomic(
 
   // Atomic rollup into dailySummaries/{YYYY-MM-DD}
   batch.set(
-    doc(db, 'dailySummaries', todayKey),
+    tenantDocRef(db, 'dailySummaries', todayKey),
     buildFirestoreBillSummaryMergePayload(todayKey, updatedBill, customerKind),
     { merge: true }
   );
@@ -2475,7 +2575,7 @@ export async function settleBillAtomic(
     if (customerKind === 'NEW') {
       custPayload.firstVisitAt = now;
     }
-    batch.set(doc(db, 'customers', phone10), custPayload, { merge: true });
+    batch.set(tenantDocRef(db, 'customers', phone10), custPayload, { merge: true });
     rollupWrites += 1;
   }
 
@@ -2502,7 +2602,7 @@ export async function updateBillDiscount(
     discount_value: discountValue,
     ...totals,
   };
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.bills = store.bills.map((b) => (b.bill_id === bill.bill_id ? updated : b));
     writeLocalStore(store);
@@ -2511,7 +2611,7 @@ export async function updateBillDiscount(
   }
 
   const db = getFirestoreDb();
-  await updateDoc(doc(db, 'bills', bill.bill_id), {
+  await updateDoc(tenantDocRef(db, 'bills', bill.bill_id), {
     discount_type: discountType,
     discount_value: discountValue,
     ...totals,
@@ -2554,7 +2654,7 @@ export async function mergeBillsAtomic(
     ...totals,
   };
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.bills = store.bills
       .filter((b) => !secondaryIds.has(b.bill_id))
@@ -2582,16 +2682,16 @@ export async function mergeBillsAtomic(
   const db = getFirestoreDb();
   const batch = writeBatch(db);
   batch.set(
-    doc(db, 'bills', primaryBill.bill_id),
+    tenantDocRef(db, 'bills', primaryBill.bill_id),
     sanitizeForFirestore(updatedPrimary)
   );
 
   let extraWrites = 0;
   for (const sec of secondaryBills) {
-    batch.delete(doc(db, 'bills', sec.bill_id));
+    batch.delete(tenantDocRef(db, 'bills', sec.bill_id));
     extraWrites += 1;
     const kotSnap = await getDocs(
-      query(collection(db, 'kots'), where('bill_id', '==', sec.bill_id))
+      query(tenantColRef(db, 'kots'), where('bill_id', '==', sec.bill_id))
     );
     trackReads(Math.max(1, kotSnap.size));
     kotSnap.docs.forEach((kd) => {
@@ -2618,7 +2718,7 @@ export async function transferBillTableAtomic(
 ): Promise<void> {
   if (bill.table_id === newTableId) return;
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.bills = store.bills.map((b) =>
       b.bill_id === bill.bill_id ? { ...b, table_id: newTableId } : b
@@ -2638,12 +2738,12 @@ export async function transferBillTableAtomic(
 
   const db = getFirestoreDb();
   const kotSnap = await getDocs(
-    query(collection(db, 'kots'), where('bill_id', '==', bill.bill_id))
+    query(tenantColRef(db, 'kots'), where('bill_id', '==', bill.bill_id))
   );
   trackReads(Math.max(1, kotSnap.size));
 
   const batch = writeBatch(db);
-  batch.update(doc(db, 'bills', bill.bill_id), { table_id: newTableId });
+  batch.update(tenantDocRef(db, 'bills', bill.bill_id), { table_id: newTableId });
   let kotWrites = 0;
   kotSnap.docs.forEach((kd) => {
     const kot = kd.data() as KOT;
@@ -2697,7 +2797,7 @@ export async function voidBillItemAtomic(
 
   const voidTodayKey = getLocalDateKey(auditEntry.created_at);
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.bills = store.bills.map((b) =>
       b.bill_id === bill.bill_id ? updatedBill : b
@@ -2714,10 +2814,10 @@ export async function voidBillItemAtomic(
 
   const db = getFirestoreDb();
   const batch = writeBatch(db);
-  batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
-  batch.set(doc(db, 'auditLogs', auditEntry.log_id), sanitizeForFirestore(auditEntry));
+  batch.set(tenantDocRef(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
+  batch.set(tenantDocRef(db, 'auditLogs', auditEntry.log_id), sanitizeForFirestore(auditEntry));
   batch.set(
-    doc(db, 'dailySummaries', voidTodayKey),
+    tenantDocRef(db, 'dailySummaries', voidTodayKey),
     {
       date: voidTodayKey,
       dayOfWeek: getDayOfWeekFromDateKey(voidTodayKey),
@@ -2740,7 +2840,7 @@ export async function clearStalePaidKotsOnce(kotIds: string[]): Promise<number> 
   const now = Date.now();
   const idSet = new Set(kotIds);
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     let updated = 0;
     store.kots = store.kots.map((k) => {
@@ -2760,7 +2860,7 @@ export async function clearStalePaidKotsOnce(kotIds: string[]): Promise<number> 
   const db = getFirestoreDb();
   const batch = writeBatch(db);
   for (const kotId of idSet) {
-    batch.update(doc(db, 'kots', kotId), {
+    batch.update(tenantDocRef(db, 'kots', kotId), {
       status: 'FINISHED',
       finished_at: now,
     });
@@ -2839,7 +2939,7 @@ export async function approvePendingTakeawayAtomic(bill: Bill): Promise<KOT[]> {
     ),
   };
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.bills = store.bills.map((b) =>
       b.bill_id === bill.bill_id ? updatedBill : b
@@ -2852,9 +2952,9 @@ export async function approvePendingTakeawayAtomic(bill: Bill): Promise<KOT[]> {
 
   const db = getFirestoreDb();
   const batch = writeBatch(db);
-  batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
+  batch.set(tenantDocRef(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
   for (const kot of createdKots) {
-    batch.set(doc(db, 'kots', kot.kot_id), sanitizeForFirestore(kot));
+    batch.set(tenantDocRef(db, 'kots', kot.kot_id), sanitizeForFirestore(kot));
   }
   await batch.commit();
   trackWrites(1 + createdKots.length);
@@ -2896,7 +2996,7 @@ export async function cancelTakeawayBillAtomic(
     created_at: now,
   };
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.bills = store.bills.map((b) =>
       b.bill_id === bill.bill_id ? updatedBill : b
@@ -2917,14 +3017,14 @@ export async function cancelTakeawayBillAtomic(
 
   const db = getFirestoreDb();
   const batch = writeBatch(db);
-  batch.set(doc(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
-  batch.set(doc(db, 'auditLogs', auditEntry.log_id), sanitizeForFirestore(auditEntry));
+  batch.set(tenantDocRef(db, 'bills', bill.bill_id), sanitizeForFirestore(updatedBill));
+  batch.set(tenantDocRef(db, 'auditLogs', auditEntry.log_id), sanitizeForFirestore(auditEntry));
 
   let closedKots = 0;
   // Pending approval bills never have KOTs yet, so skip the KOT read to save quota
   if (bill.status !== 'PENDING_APPROVAL') {
     const kotSnap = await getDocs(
-      query(collection(db, 'kots'), where('bill_id', '==', bill.bill_id))
+      query(tenantColRef(db, 'kots'), where('bill_id', '==', bill.bill_id))
     );
     trackReads(Math.max(1, kotSnap.size));
     kotSnap.docs.forEach((kd) => {
@@ -2979,7 +3079,7 @@ export async function createServiceRequest(params: {
     created_at: now,
   };
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const existingIdx = store.serviceRequests.findIndex(
       (r) =>
@@ -3013,7 +3113,7 @@ export async function createServiceRequest(params: {
   }
 
   const db = getFirestoreDb();
-  const docRef = doc(db, 'serviceRequests', deterministicId);
+  const docRef = tenantDocRef(db, 'serviceRequests', deterministicId);
   try {
     const existingSnap = await getDoc(docRef);
     trackReads(1);
@@ -3040,7 +3140,7 @@ export async function createServiceRequest(params: {
     // If previous resolved alert had another guest_uid, create a fresh guest-scoped ID
     const fallbackId = `${deterministicId}_${(guestUid || 'g').slice(0, 6)}`;
     const fallbackReq: ServiceRequest = { ...req, req_id: fallbackId };
-    await setDoc(doc(db, 'serviceRequests', fallbackId), sanitizeForFirestore(fallbackReq));
+    await setDoc(tenantDocRef(db, 'serviceRequests', fallbackId), sanitizeForFirestore(fallbackReq));
     trackWrites(1);
     return { request: fallbackReq, alreadyPending: false };
   }
@@ -3051,7 +3151,7 @@ export async function createServiceRequest(params: {
 }
 
 export async function resolveServiceRequest(reqId: string): Promise<void> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.serviceRequests = store.serviceRequests.map((r) =>
       r.req_id === reqId ? { ...r, resolved: true } : r
@@ -3062,7 +3162,7 @@ export async function resolveServiceRequest(reqId: string): Promise<void> {
   }
 
   const db = getFirestoreDb();
-  await updateDoc(doc(db, 'serviceRequests', reqId), { resolved: true });
+  await updateDoc(tenantDocRef(db, 'serviceRequests', reqId), { resolved: true });
   trackWrites(1);
 }
 
@@ -3074,7 +3174,7 @@ export async function resolveServiceRequest(reqId: string): Promise<void> {
 export async function fetchExpensesByDateOnce(
   dateKey: string
 ): Promise<ExpenseDoc[]> {
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const list = (store.expenses || [])
       .filter((e) => (e.date || getLocalDateKey(e.created_at)) === dateKey)
@@ -3084,7 +3184,7 @@ export async function fetchExpensesByDateOnce(
   }
 
   const db = getFirestoreDb();
-  const q = query(collection(db, 'expenses'), where('date', '==', dateKey));
+  const q = query(tenantColRef(db, 'expenses'), where('date', '==', dateKey));
   const snap = await getDocs(q);
   trackReads(Math.max(1, snap.size));
   return snap.docs
@@ -3122,7 +3222,7 @@ export async function logExpenseAtomic(params: {
     created_at: now,
   };
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     store.expenses = [entry, ...(store.expenses || [])];
     const summary =
@@ -3136,9 +3236,9 @@ export async function logExpenseAtomic(params: {
 
   const db = getFirestoreDb();
   const batch = writeBatch(db);
-  batch.set(doc(db, 'expenses', entry.id), sanitizeForFirestore(entry));
+  batch.set(tenantDocRef(db, 'expenses', entry.id), sanitizeForFirestore(entry));
   batch.set(
-    doc(db, 'dailySummaries', dateKey),
+    tenantDocRef(db, 'dailySummaries', dateKey),
     {
       date: dateKey,
       dayOfWeek: getDayOfWeekFromDateKey(dateKey),
@@ -3164,7 +3264,7 @@ export async function deleteExpenseAtomic(expense: ExpenseDoc): Promise<void> {
   const dateKey = expense.date || getLocalDateKey(expense.created_at);
   const amount = roundMoney(Math.max(0, Number(expense.amount) || 0));
 
-  if (!IS_FIREBASE_LIVE) {
+  if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
     const exists = (store.expenses || []).some((e) => e.id === expense.id);
     if (!exists) return;
@@ -3180,9 +3280,9 @@ export async function deleteExpenseAtomic(expense: ExpenseDoc): Promise<void> {
 
   const db = getFirestoreDb();
   const batch = writeBatch(db);
-  batch.delete(doc(db, 'expenses', expense.id));
+  batch.delete(tenantDocRef(db, 'expenses', expense.id));
   batch.set(
-    doc(db, 'dailySummaries', dateKey),
+    tenantDocRef(db, 'dailySummaries', dateKey),
     {
       date: dateKey,
       dayOfWeek: getDayOfWeekFromDateKey(dateKey),

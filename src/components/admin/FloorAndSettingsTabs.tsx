@@ -91,17 +91,20 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
     setDailyPin(cafe.settings.dailyPin || '4829');
   }, [cafe]);
 
+  const origin =
+    typeof window !== 'undefined'
+      ? window.location.origin
+      : 'https://brewos.pages.dev';
+
+  const storefrontUrl = `${origin}/`;
+
   // Generate crisp SVG QR codes for the Public Takeaway Storefront (/) and every saved table URL
   useEffect(() => {
     let cancelled = false;
-    const origin =
-      typeof window !== 'undefined'
-        ? window.location.origin
-        : 'https://brewos.pages.dev';
 
     const buildAll = async () => {
       try {
-        const rootSvg = await QRCode.toString(`${origin}/`, {
+        const rootSvg = await QRCode.toString(storefrontUrl, {
           type: 'svg',
           margin: 1,
           color: { dark: '#1C1613', light: '#FFFFFF' },
@@ -113,7 +116,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
 
       const next: Record<string, string> = {};
       for (const t of cafe.tables) {
-        const url = `${origin}/?portal=customer&table=${t.id}`;
+        const url = `${origin}/?portal=customer&table=${encodeURIComponent(t.id)}`;
         try {
           next[t.id] = await QRCode.toString(url, {
             type: 'svg',
@@ -131,13 +134,12 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
     return () => {
       cancelled = true;
     };
-  }, [cafe.tables]);
+  }, [cafe.tables, origin, storefrontUrl]);
 
   const handleCopyStorefrontLink = async () => {
-    const url = `${origin}/`;
     try {
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(url);
+        await navigator.clipboard.writeText(storefrontUrl);
         setCopiedStorefront(true);
         window.setTimeout(() => setCopiedStorefront(false), 2200);
       }
@@ -210,11 +212,6 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
     }
   };
 
-  const origin =
-    typeof window !== 'undefined'
-      ? window.location.origin
-      : 'https://brewos.pages.dev';
-
   return (
     <div className="space-y-6">
       <div className="no-print flex flex-wrap items-center justify-between gap-3">
@@ -234,10 +231,10 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
       {/* Floor Table & Zone Setup + Daily Table PIN Gate */}
       <form
         onSubmit={handleSaveFloorAndPin}
-        className="no-print grid grid-cols-1 lg:grid-cols-12 gap-5 items-start"
+        className="no-print grid grid-cols-1 xl:grid-cols-12 gap-5 items-start"
       >
         {/* Table Count & Zone Setup */}
-        <section className="lg:col-span-8 bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
+        <section className="xl:col-span-8 bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Layers className="w-5 h-5 text-[#9A4D1A]" />
@@ -269,20 +266,20 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
           </datalist>
 
           <div className="divide-y divide-[#F0EBE2] border border-[#EAE4D9] rounded-xl overflow-hidden">
-            <div className="hidden sm:grid sm:grid-cols-12 gap-2.5 px-3.5 py-2 bg-[#FAF8F4] text-xs font-semibold text-[#6E6359]">
-              <span className="col-span-2">Code</span>
-              <span className="col-span-4">Table Name</span>
-              <span className="col-span-3">Zone (Optional)</span>
-              <span className="col-span-2">Seats</span>
-              <span className="col-span-1 text-right">Del</span>
+            <div className="hidden sm:flex sm:items-center gap-2 px-3.5 py-2 bg-[#FAF8F4] text-xs font-semibold text-[#6E6359]">
+              <span className="w-12 shrink-0">Code</span>
+              <span className="min-w-0 flex-1">Table Name</span>
+              <span className="min-w-0 flex-1">Zone (Optional)</span>
+              <span className="w-16 shrink-0 text-center">Seats</span>
+              <span className="w-10 shrink-0 text-center">Del</span>
             </div>
 
             {tablesDraft.map((t) => (
               <div
                 key={t.id}
-                className="p-3 sm:px-3.5 sm:py-2.5 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center bg-white"
+                className="p-3 sm:px-3.5 sm:py-2.5 flex flex-col sm:flex-row sm:items-center gap-2 bg-white"
               >
-                <div className="sm:col-span-2 flex items-center justify-between sm:justify-start">
+                <div className="sm:w-12 sm:shrink-0 flex items-center justify-between sm:justify-start">
                   <span className="font-mono text-sm font-bold text-[#1C1613] tabular-nums">
                     {t.id}
                   </span>
@@ -291,13 +288,13 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
                     disabled={tablesDraft.length <= 1}
                     onClick={() => handleRemoveTable(t.id)}
                     aria-label={`Remove ${t.label}`}
-                    className="sm:hidden min-h-[44px] min-w-[44px] rounded-xl border border-rose-200 text-[#B91C1C] hover:bg-rose-50 disabled:opacity-35 flex items-center justify-center"
+                    className="sm:hidden w-10 h-10 shrink-0 rounded-xl border border-rose-200 text-[#B91C1C] hover:bg-rose-50 disabled:opacity-35 flex items-center justify-center"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
 
-                <div className="sm:col-span-4">
+                <div className="min-w-0 flex-1">
                   <input
                     type="text"
                     value={t.label}
@@ -309,7 +306,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
                   />
                 </div>
 
-                <div className="sm:col-span-3">
+                <div className="min-w-0 flex-1">
                   <input
                     type="text"
                     list="brewos-zone-presets"
@@ -323,7 +320,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
                   />
                 </div>
 
-                <div className="sm:col-span-2">
+                <div className="w-full sm:w-16 shrink-0">
                   <input
                     type="number"
                     min={1}
@@ -335,17 +332,17 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
                       })
                     }
                     aria-label={`${t.id} seats`}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs tabular-nums text-[#1C1613] outline-none focus:border-[#9A4D1A]"
+                    className="w-full min-h-[44px] px-2 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-xs tabular-nums text-center text-[#1C1613] outline-none focus:border-[#9A4D1A]"
                   />
                 </div>
 
-                <div className="hidden sm:flex sm:col-span-1 justify-end">
+                <div className="hidden sm:flex w-10 h-10 shrink-0 items-center justify-center">
                   <button
                     type="button"
                     disabled={tablesDraft.length <= 1}
                     onClick={() => handleRemoveTable(t.id)}
                     aria-label={`Remove ${t.label}`}
-                    className="min-h-[44px] min-w-[44px] rounded-xl border border-rose-200 text-[#B91C1C] hover:bg-rose-50 disabled:opacity-35 flex items-center justify-center"
+                    className="w-10 h-10 shrink-0 rounded-xl border border-rose-200 text-[#B91C1C] hover:bg-rose-50 disabled:opacity-35 flex items-center justify-center"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -356,7 +353,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
         </section>
 
         {/* Daily Table PIN Gate & Save Card */}
-        <section className="lg:col-span-4 bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
+        <section className="xl:col-span-4 bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <ShieldCheck className="w-5 h-5 text-[#9A4D1A] shrink-0" />
@@ -383,7 +380,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
             <label className="block text-xs font-semibold text-[#6E6359]">
               4-Digit Daily PIN
             </label>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2">
               <input
                 type="text"
                 inputMode="numeric"
@@ -393,12 +390,12 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
                   setDailyPin(e.target.value.replace(/\D/g, '').slice(0, 4))
                 }
                 aria-label="Daily 4-digit table PIN"
-                className="min-w-0 flex-1 min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-base tracking-[0.2em] tabular-nums"
+                className="min-w-[100px] w-full flex-1 min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-base tracking-[0.2em] tabular-nums"
               />
               <button
                 type="button"
                 onClick={regenerateDailyPin}
-                className="shrink-0 whitespace-nowrap min-h-[44px] px-3 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613]"
+                className="shrink-0 whitespace-nowrap min-h-[44px] px-3.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613]"
               >
                 Regenerate
               </button>
@@ -444,11 +441,11 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
             </span>
           </div>
           <p className="text-xs text-[#6E6359]">
-            Share on Instagram bio, WhatsApp status, Google Maps, or print at the pickup counter so guests can browse &amp; place takeaway orders directly at your root URL.
+            Share on Instagram bio, WhatsApp status, Google Maps, or print at the pickup counter so guests can browse &amp; place takeaway orders directly at your outlet URL.
           </p>
           <div className="no-print flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
             <span className="px-3 min-h-[44px] inline-flex items-center rounded-xl bg-[#FAF8F4] border border-[#EAE4D9] font-mono text-xs text-[#1C1613] max-w-full truncate">
-              {origin}/
+              {storefrontUrl}
             </span>
             <button
               type="button"
@@ -468,7 +465,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
               )}
             </button>
             <a
-              href={`${origin}/`}
+              href={storefrontUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="min-h-[44px] px-3 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
@@ -507,7 +504,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
 
         <div className="qr-tent-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {cafe.tables.map((t) => {
-            const tableUrl = `${origin}/?portal=customer&table=${t.id}`;
+            const tableUrl = `${origin}/?portal=customer&table=${encodeURIComponent(t.id)}`;
             return (
               <div
                 key={t.id}
@@ -541,7 +538,7 @@ export function FloorAndQrTab({ cafe }: { cafe: CafeDoc }) {
                   href={tableUrl}
                   className="no-print text-xs font-mono text-[#6E6359] hover:text-[#9A4D1A] truncate max-w-full"
                 >
-                  ?portal=customer&amp;table={t.id}
+                  /?portal=customer&amp;table={t.id}
                 </a>
               </div>
             );
