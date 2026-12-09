@@ -133,7 +133,7 @@ export function ItemCustomizerSheet({
 
   return (
     <div
-      className="brewos-fade-in fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs sm:p-4"
+      className="brewos-fade-in fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`Customize ${item.name}`}

@@ -10,7 +10,7 @@ import {
   Utensils,
   Zap,
 } from 'lucide-react';
-import { CartItem, MenuItem, TaxMode } from '../../types/brewos';
+import { MenuItem, TaxMode } from '../../types/brewos';
 import { formatINR } from '../../utils/billing';
 import { DietaryMark } from '../shared/DietaryMark';
 

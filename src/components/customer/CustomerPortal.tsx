@@ -3048,20 +3048,6 @@ export function CustomerPortal({
         </div>
       )}
 
-      {/* Customization Bottom Sheet */}
-      {customizingItem && (() => {
-        const pricing = getEffectiveItemPricing(customizingItem, categoryByName, nowClock);
-        return (
-          <ItemCustomizerSheet
-            item={customizingItem}
-            effectiveBasePrice={pricing.effectivePrice}
-            promoLabel={pricing.promoLabel}
-            onClose={() => setCustomizingItem(null)}
-            onConfirm={addToCart}
-          />
-        );
-      })()}
-
       {/* Spring Cart & Checkout Bottom Sheet */}
       {showCartSheet && (
         <div
@@ -3407,6 +3393,20 @@ export function CustomerPortal({
           </div>
         </div>
       )}
+
+      {/* Customization Bottom Sheet (rendered above Cart & Checkout sheet) */}
+      {customizingItem && (() => {
+        const pricing = getEffectiveItemPricing(customizingItem, categoryByName, nowClock);
+        return (
+          <ItemCustomizerSheet
+            item={customizingItem}
+            effectiveBasePrice={pricing.effectivePrice}
+            promoLabel={pricing.promoLabel}
+            onClose={() => setCustomizingItem(null)}
+            onConfirm={addToCart}
+          />
+        );
+      })()}
     </div>
   );
 }
