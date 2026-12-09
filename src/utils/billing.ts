@@ -21,6 +21,7 @@ import {
   resolveBillTaxConfig,
   TaxConfig,
 } from './taxMath';
+import { buildRawBTUrlFromText } from './thermalPrinter';
 
 export const PICKUP_TIME_OPTIONS: PickupTimeOption[] = [
   'ASAP (~15m)',
@@ -404,13 +405,7 @@ export function buildThermalReceiptText(bill: Bill, settings: CafeSettings): str
 
 export function buildRawBTIntentUrl(bill: Bill, settings: CafeSettings): string {
   const receiptText = buildThermalReceiptText(bill, settings);
-  const bytes = new TextEncoder().encode(receiptText);
-  let binary = '';
-  bytes.forEach((b) => {
-    binary += String.fromCharCode(b);
-  });
-  const base64 = btoa(binary);
-  return `rawbt:base64,${base64}`;
+  return buildRawBTUrlFromText(receiptText);
 }
 
 export function buildWhatsAppBillUrl(bill: Bill, settings: CafeSettings): string {

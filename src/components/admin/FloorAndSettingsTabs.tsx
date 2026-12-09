@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   Activity,
   AlertTriangle,
+  Bluetooth,
   Check,
   Clock,
   Copy,
@@ -63,6 +64,13 @@ import {
   saveRememberedDeviceSession,
 } from '../../utils/pinAuth';
 import { calculateGstTotals, formatHalfGstRate } from '../../utils/taxMath';
+import {
+  buildTestPrintReceiptText,
+  getThermalPrintCapabilities,
+  printViaBluetoothSerial,
+  printViaDirectBluetooth,
+  triggerRawBTPrint,
+} from '../../utils/thermalPrinter';
 import { getEffectiveUpiPayeeName, isValidUpiId } from '../../utils/upi';
 import { UpiQrCard } from '../shared/UpiQrCard';
 
@@ -699,6 +707,65 @@ export function SettingsTab({
     }
   };
 
+  const [testPrintBusy, setTestPrintBusy] = useState(false);
+  const [testPrintFeedback, setTestPrintFeedback] = useState<{
+    tone: 'success' | 'warn' | 'error';
+    message: string;
+  } | null>(null);
+  const printerCaps = getThermalPrintCapabilities();
+
+  const handleTestRawBtPrint = async () => {
+    if (testPrintBusy) return;
+    setTestPrintBusy(true);
+    setTestPrintFeedback(null);
+    try {
+      const slip = buildTestPrintReceiptText(settings);
+      const res = await triggerRawBTPrint(slip);
+      setTestPrintFeedback({
+        tone: res.launched ? 'success' : 'warn',
+        message: res.message,
+      });
+    } finally {
+      setTestPrintBusy(false);
+    }
+  };
+
+  const handleTestDirectBtPrint = async () => {
+    if (testPrintBusy) return;
+    setTestPrintBusy(true);
+    setTestPrintFeedback(null);
+    try {
+      const slip = buildTestPrintReceiptText(settings);
+      const res = await printViaDirectBluetooth(slip);
+      setTestPrintFeedback({
+        tone: res.ok ? 'success' : 'error',
+        message: res.ok
+          ? `Test slip printed to ${res.deviceName || 'Bluetooth Printer'}.`
+          : res.error || 'Direct Bluetooth test print failed.',
+      });
+    } finally {
+      setTestPrintBusy(false);
+    }
+  };
+
+  const handleTestSerialPrint = async () => {
+    if (testPrintBusy) return;
+    setTestPrintBusy(true);
+    setTestPrintFeedback(null);
+    try {
+      const slip = buildTestPrintReceiptText(settings);
+      const res = await printViaBluetoothSerial(slip);
+      setTestPrintFeedback({
+        tone: res.ok ? 'success' : 'error',
+        message: res.ok
+          ? 'Test slip sent to Bluetooth COM port printer.'
+          : res.error || 'Bluetooth COM port test print failed.',
+      });
+    } finally {
+      setTestPrintBusy(false);
+    }
+  };
+
   const handleDeauthorizeThisDevice = async () => {
     setDeauthorizing(true);
     try {
@@ -1078,9 +1145,70 @@ export function SettingsTab({
                     }
                     className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-xs"
                   >
-                    <option value="80mm">80mm Standard Thermal</option>
-                    <option value="58mm">58mm Compact Bluetooth</option>
+                    <option value="80mm">80mm (3-inch) Standard Thermal</option>
+                    <option value="58mm">58mm (2-inch) Compact Bluetooth</option>
                   </select>
+                </div>
+
+                {/* Thermal Bluetooth / RawBT Test Print Strip */}
+                <div className="md:col-span-2 rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-[#1C1613]">
+                        Bluetooth Thermal Printer Test ({settings.receiptWidth})
+                      </p>
+                      <p className="text-xs text-[#6E6359]">
+                        Android: select your Qplus 3-inch printer inside RawBT → Connection → Bluetooth. Desktop/Chrome: use Direct Bluetooth or COM Port.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={testPrintBusy}
+                      onClick={() => void handleTestRawBtPrint()}
+                      className="min-h-[42px] px-3.5 rounded-xl bg-[#9A4D1A] hover:bg-[#7F3D13] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Bluetooth className="w-3.5 h-3.5" />
+                      <span>{testPrintBusy ? 'Sending...' : 'Test RawBT Print'}</span>
+                    </button>
+                    {printerCaps.supportsWebBluetooth && (
+                      <button
+                        type="button"
+                        disabled={testPrintBusy}
+                        onClick={() => void handleTestDirectBtPrint()}
+                        className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] disabled:opacity-50 text-[#1C1613] text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <Bluetooth className="w-3.5 h-3.5 text-[#9A4D1A]" />
+                        <span>Test Direct Bluetooth (BLE)</span>
+                      </button>
+                    )}
+                    {printerCaps.supportsWebSerial && (
+                      <button
+                        type="button"
+                        disabled={testPrintBusy}
+                        onClick={() => void handleTestSerialPrint()}
+                        className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] disabled:opacity-50 text-[#1C1613] text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-[#9A4D1A]" />
+                        <span>Test Bluetooth COM Port</span>
+                      </button>
+                    )}
+                  </div>
+                  {testPrintFeedback && (
+                    <p
+                      role="status"
+                      className={`text-xs font-medium rounded-lg px-3 py-2 border ${
+                        testPrintFeedback.tone === 'success'
+                          ? 'bg-[#ECFDF5] border-emerald-200 text-[#14532D]'
+                          : testPrintFeedback.tone === 'warn'
+                          ? 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
+                          : 'bg-rose-50 border-rose-200 text-[#991B1B]'
+                      }`}
+                    >
+                      {testPrintFeedback.message}
+                    </p>
+                  )}
                 </div>
               </div>
 

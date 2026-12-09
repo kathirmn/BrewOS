@@ -30,7 +30,6 @@ import {
 } from '../../services/db';
 import { formatINR, getLocalDateKey } from '../../utils/billing';
 import {
-  buildZReportRawBTUrl,
   buildZReportThermalText,
   buildZReportWhatsAppText,
   buildZReportWhatsAppUrl,
@@ -38,6 +37,13 @@ import {
   formatDisplayDate,
   normalizeIndianWhatsappNumber,
 } from '../../utils/zReport';
+import {
+  buildRawBTDirectSchemeUrl,
+  getThermalPrintCapabilities,
+  printViaBluetoothSerial,
+  printViaDirectBluetooth,
+  triggerRawBTPrint,
+} from '../../utils/thermalPrinter';
 import { PettyCashModal } from './PettyCashModal';
 
 interface ZReportModalProps {
@@ -62,6 +68,12 @@ export function ZReportModal({
   const [copied, setCopied] = useState<boolean>(false);
   const [showPettyCash, setShowPettyCash] = useState<boolean>(false);
   const [showCashExpenseList, setShowCashExpenseList] = useState<boolean>(false);
+  const [rawBtBusy, setRawBtBusy] = useState<boolean>(false);
+  const [rawBtNotice, setRawBtNotice] = useState<{
+    tone: 'success' | 'warn' | 'error';
+    message: string;
+    showFallbacks?: boolean;
+  } | null>(null);
 
   const loadReportData = useCallback(async (targetDateKey: string) => {
     setLoading(true);
@@ -118,10 +130,62 @@ export function ZReportModal({
     [summary, settings]
   );
 
-  const rawBtUrl = useMemo(
-    () => buildZReportRawBTUrl(summary, settings),
-    [summary, settings]
+  const directRawBtSchemeUrl = useMemo(
+    () => buildRawBTDirectSchemeUrl(thermalText),
+    [thermalText]
   );
+
+  const printCaps = useMemo(() => getThermalPrintCapabilities(), []);
+
+  const handleZReportRawBt = async () => {
+    if (rawBtBusy) return;
+    setRawBtBusy(true);
+    setRawBtNotice(null);
+    try {
+      const res = await triggerRawBTPrint(thermalText);
+      setRawBtNotice({
+        tone: res.launched ? 'success' : 'warn',
+        message: res.message,
+        showFallbacks: !res.launched,
+      });
+    } finally {
+      setRawBtBusy(false);
+    }
+  };
+
+  const handleZReportDirectBt = async () => {
+    if (rawBtBusy) return;
+    setRawBtBusy(true);
+    setRawBtNotice(null);
+    try {
+      const res = await printViaDirectBluetooth(thermalText);
+      setRawBtNotice({
+        tone: res.ok ? 'success' : 'error',
+        message: res.ok
+          ? `Z-Report printed to ${res.deviceName || 'Bluetooth Printer'}.`
+          : res.error || 'Direct Bluetooth print failed.',
+      });
+    } finally {
+      setRawBtBusy(false);
+    }
+  };
+
+  const handleZReportSerial = async () => {
+    if (rawBtBusy) return;
+    setRawBtBusy(true);
+    setRawBtNotice(null);
+    try {
+      const res = await printViaBluetoothSerial(thermalText);
+      setRawBtNotice({
+        tone: res.ok ? 'success' : 'error',
+        message: res.ok
+          ? 'Z-Report sent to Bluetooth COM port printer.'
+          : res.error || 'Bluetooth COM port print failed.',
+      });
+    } finally {
+      setRawBtBusy(false);
+    }
+  };
 
   const handleCopyText = async () => {
     const text = buildZReportWhatsAppText(summary, settings);
@@ -536,14 +600,73 @@ export function ZReportModal({
               <span>Print {settings.receiptWidth}</span>
             </button>
 
-            <a
-              href={rawBtUrl}
-              className="min-h-[44px] px-2.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
+            <button
+              type="button"
+              disabled={rawBtBusy}
+              onClick={() => void handleZReportRawBt()}
+              className="min-h-[44px] px-2.5 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] disabled:opacity-50 text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
             >
               <Bluetooth className="w-3.5 h-3.5 text-[#9A4D1A]" />
-              <span>RawBT</span>
-            </a>
+              <span>{rawBtBusy ? 'Sending...' : 'RawBT'}</span>
+            </button>
           </div>
+
+          {rawBtNotice && (
+            <div
+              role="status"
+              className={`rounded-xl border px-3 py-2.5 text-xs space-y-2 ${
+                rawBtNotice.tone === 'success'
+                  ? 'bg-[#ECFDF5] border-emerald-200 text-[#14532D]'
+                  : rawBtNotice.tone === 'warn'
+                  ? 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
+                  : 'bg-rose-50 border-rose-200 text-[#991B1B]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="font-medium leading-relaxed">{rawBtNotice.message}</p>
+                <button
+                  type="button"
+                  onClick={() => setRawBtNotice(null)}
+                  aria-label="Dismiss print status"
+                  className="p-0.5 rounded hover:bg-black/5 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {rawBtNotice.showFallbacks && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {printCaps.platform === 'android' && (
+                    <a
+                      href={directRawBtSchemeUrl}
+                      className="inline-flex items-center px-2.5 py-1.5 rounded-lg bg-[#9A4D1A] text-white font-semibold"
+                    >
+                      Try rawbt:// Link
+                    </a>
+                  )}
+                  {printCaps.supportsWebBluetooth && (
+                    <button
+                      type="button"
+                      disabled={rawBtBusy}
+                      onClick={() => void handleZReportDirectBt()}
+                      className="inline-flex items-center px-2.5 py-1.5 rounded-lg border border-[#D8D0C3] bg-white text-[#1C1613] font-semibold"
+                    >
+                      Direct Bluetooth (BLE)
+                    </button>
+                  )}
+                  {printCaps.supportsWebSerial && (
+                    <button
+                      type="button"
+                      disabled={rawBtBusy}
+                      onClick={() => void handleZReportSerial()}
+                      className="inline-flex items-center px-2.5 py-1.5 rounded-lg border border-[#D8D0C3] bg-white text-[#1C1613] font-semibold"
+                    >
+                      Bluetooth COM Port
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

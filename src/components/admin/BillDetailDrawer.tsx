@@ -29,7 +29,7 @@ import {
   voidBillItemAtomic,
 } from '../../services/db';
 import {
-  buildRawBTIntentUrl,
+  buildThermalReceiptText,
   buildWhatsAppBillUrl,
   computeBillTotals,
   formatBillNumber,
@@ -45,6 +45,7 @@ import {
   getInclusiveTaxBannerText,
   resolveBillTaxConfig,
 } from '../../utils/taxMath';
+import { triggerRawBTPrint } from '../../utils/thermalPrinter';
 import { getEffectiveUpiPayeeName, isValidUpiId } from '../../utils/upi';
 import { DietaryMark } from '../shared/DietaryMark';
 import { ThermalReceiptModal } from '../shared/ThermalReceiptModal';
@@ -101,8 +102,13 @@ export function BillDetailDrawer({
   const [showCancelTakeaway, setShowCancelTakeaway] = useState(false);
   const [cancelReason, setCancelReason] = useState('Customer No-Show');
 
-  // Thermal Receipt Modal
+  // Thermal Receipt Modal & Quick RawBT Print State
   const [showReceipt, setShowReceipt] = useState(false);
+  const [rawBtBusy, setRawBtBusy] = useState(false);
+  const [rawBtNotice, setRawBtNotice] = useState<{
+    launched: boolean;
+    message: string;
+  } | null>(null);
 
   // Escape closes innermost sub-modal or drawer (ThermalReceiptModal handles its own Escape)
   useEffect(() => {
@@ -811,6 +817,41 @@ export function BillDetailDrawer({
 
         {/* Sticky Settlement & Print Footer */}
         <div className="p-4 border-t border-[#EAE4D9] bg-[#FAF8F4] space-y-2.5">
+          {rawBtNotice && (
+            <div
+              role="status"
+              className={`rounded-xl border px-3 py-2 text-xs flex items-start justify-between gap-2 ${
+                rawBtNotice.launched
+                  ? 'bg-[#ECFDF5] border-emerald-200 text-[#14532D]'
+                  : 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
+              }`}
+            >
+              <div className="space-y-1">
+                <p className="font-medium leading-snug">{rawBtNotice.message}</p>
+                {!rawBtNotice.launched && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRawBtNotice(null);
+                      setShowReceipt(true);
+                    }}
+                    className="font-bold text-[#9A4D1A] underline underline-offset-2"
+                  >
+                    Open Direct Bluetooth / COM Print →
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setRawBtNotice(null)}
+                aria-label="Dismiss print status"
+                className="p-0.5 rounded hover:bg-black/5 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
@@ -821,13 +862,28 @@ export function BillDetailDrawer({
               <span>Print</span>
             </button>
 
-            <a
-              href={buildRawBTIntentUrl(previewBill, cafe.settings)}
-              className="min-h-[44px] px-2 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
+            <button
+              type="button"
+              disabled={rawBtBusy}
+              onClick={() => {
+                if (rawBtBusy) return;
+                setRawBtBusy(true);
+                setRawBtNotice(null);
+                const text = buildThermalReceiptText(previewBill, cafe.settings);
+                void triggerRawBTPrint(text)
+                  .then((res) => {
+                    setRawBtNotice({
+                      launched: res.launched,
+                      message: res.message,
+                    });
+                  })
+                  .finally(() => setRawBtBusy(false));
+              }}
+              className="min-h-[44px] px-2 rounded-xl border border-[#D8D0C3] bg-white hover:bg-[#F3EFE8] disabled:opacity-50 text-xs font-semibold text-[#1C1613] flex items-center justify-center gap-1.5"
             >
               <Bluetooth className="w-3.5 h-3.5 text-[#9A4D1A]" />
-              <span>RawBT</span>
-            </a>
+              <span>{rawBtBusy ? 'Sending...' : 'RawBT'}</span>
+            </button>
 
             <a
               href={buildWhatsAppBillUrl(previewBill, cafe.settings)}

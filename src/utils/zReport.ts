@@ -6,6 +6,7 @@ import {
   isTakeawayOrder,
   roundMoney,
 } from './billing';
+import { buildRawBTUrlFromText } from './thermalPrinter';
 
 export interface ZReportSummary {
   dateKey: string;
@@ -292,10 +293,5 @@ export function buildZReportRawBTUrl(
   settings: CafeSettings
 ): string {
   const receiptText = buildZReportThermalText(summary, settings);
-  const bytes = new TextEncoder().encode(receiptText);
-  let binary = '';
-  bytes.forEach((b) => {
-    binary += String.fromCharCode(b);
-  });
-  return `rawbt:base64,${btoa(binary)}`;
+  return buildRawBTUrlFromText(receiptText);
 }
