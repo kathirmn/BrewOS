@@ -1,4 +1,6 @@
 import {
+  AggregatorChannel,
+  AggregatorConfig,
   Bill,
   BillItem,
   BillSource,
@@ -6,6 +8,9 @@ import {
   CanonicalPaymentMethod,
   DailySummaryDoc,
   DiscountType,
+  KOTStatus,
+  MenuItem,
+  OrderChannel,
   OrderType,
   PaymentMethod,
   PaymentSplits,
@@ -133,13 +138,205 @@ export function getCafeInitials(cafeName?: string): string {
   return `${words[0][0]}${words[1][0]}`.toUpperCase();
 }
 
+export const DEFAULT_AGGREGATOR_CONFIG: AggregatorConfig = {
+  enabled: true,
+  zomatoEnabled: true,
+  swiggyEnabled: true,
+  defaultMarkupPercent: 0,
+  zomatoCommissionPercent: 24,
+  swiggyCommissionPercent: 26,
+  applyParcelCharge: true,
+};
+
+export function resolveAggregatorConfig(
+  settings?: Pick<CafeSettings, 'aggregatorConfig'> | null
+): AggregatorConfig {
+  const raw = settings?.aggregatorConfig;
+  if (!raw) return { ...DEFAULT_AGGREGATOR_CONFIG };
+  const clampPct = (val: unknown, fallback: number, max = 100) => {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 0) return fallback;
+    return Math.min(max, Math.round(num * 100) / 100);
+  };
+  return {
+    enabled: raw.enabled !== false,
+    zomatoEnabled: raw.zomatoEnabled !== false,
+    swiggyEnabled: raw.swiggyEnabled !== false,
+    defaultMarkupPercent: clampPct(raw.defaultMarkupPercent, 0, 200),
+    zomatoCommissionPercent: clampPct(raw.zomatoCommissionPercent, 24, 60),
+    swiggyCommissionPercent: clampPct(raw.swiggyCommissionPercent, 26, 60),
+    applyParcelCharge: raw.applyParcelCharge !== false,
+  };
+}
+
+export function isAggregatorChannel(
+  channel?: OrderChannel | string | null
+): channel is AggregatorChannel {
+  return channel === 'ZOMATO' || channel === 'SWIGGY';
+}
+
+export function getOrderChannel(
+  record?: {
+    channel?: OrderChannel;
+    source?: BillSource;
+    order_type?: OrderType;
+    table_id?: string;
+    payment_method?: PaymentMethod | null;
+  } | null
+): OrderChannel {
+  if (!record) return 'DINE_IN';
+  if (
+    record.channel === 'ZOMATO' ||
+    record.source === 'ZOMATO' ||
+    record.payment_method === 'ZOMATO' ||
+    (record.table_id || '').toLowerCase() === 'zomato'
+  ) {
+    return 'ZOMATO';
+  }
+  if (
+    record.channel === 'SWIGGY' ||
+    record.source === 'SWIGGY' ||
+    record.payment_method === 'SWIGGY' ||
+    (record.table_id || '').toLowerCase() === 'swiggy'
+  ) {
+    return 'SWIGGY';
+  }
+  if (record.channel === 'ONLINE_TAKEAWAY' || record.source === 'ONLINE_TAKEAWAY') {
+    return 'ONLINE_TAKEAWAY';
+  }
+  if (
+    record.channel === 'TAKEAWAY' ||
+    record.order_type === 'TAKEAWAY' ||
+    (record.table_id || '').toLowerCase() === 'takeaway'
+  ) {
+    return 'TAKEAWAY';
+  }
+  return 'DINE_IN';
+}
+
+export function isAggregatorOrder(
+  record?: {
+    channel?: OrderChannel;
+    source?: BillSource;
+    order_type?: OrderType;
+    table_id?: string;
+    payment_method?: PaymentMethod | null;
+  } | null
+): boolean {
+  return isAggregatorChannel(getOrderChannel(record));
+}
+
+export function formatAggregatorLabel(
+  channel: AggregatorChannel,
+  aggregatorOrderId?: string | null,
+  fallbackRef?: string | null
+): string {
+  const cleanId = (aggregatorOrderId || '').trim().replace(/^#/, '');
+  if (cleanId) {
+    return `${channel} #${cleanId}`;
+  }
+  if (fallbackRef) {
+    return `${channel} ${fallbackRef}`;
+  }
+  return channel;
+}
+
 /**
- * Determines whether a bill or KOT is a Takeaway/Parcel order (backward-compatible).
+ * Resolves the dish price for Zomato/Swiggy using per-dish explicit `aggregatorPrice`
+ * or falling back to `defaultMarkupPercent` rounded cleanly to nearest ₹1.
+ */
+export function resolveDishChannelPrice(
+  item: Pick<MenuItem, 'price' | 'aggregatorPrice'>,
+  channel: OrderChannel,
+  settings?: Pick<CafeSettings, 'aggregatorConfig'> | null,
+  effectiveDirectPrice?: number
+): number {
+  const baseDirect =
+    typeof effectiveDirectPrice === 'number' && Number.isFinite(effectiveDirectPrice)
+      ? effectiveDirectPrice
+      : item.price;
+  if (!isAggregatorChannel(channel)) {
+    return roundMoney(Math.max(0, baseDirect));
+  }
+  if (
+    typeof item.aggregatorPrice === 'number' &&
+    Number.isFinite(item.aggregatorPrice) &&
+    item.aggregatorPrice > 0
+  ) {
+    return roundMoney(item.aggregatorPrice);
+  }
+  const agg = resolveAggregatorConfig(settings);
+  if (agg.defaultMarkupPercent > 0) {
+    return Math.round(item.price * (1 + agg.defaultMarkupPercent / 100));
+  }
+  return roundMoney(Math.max(0, item.price));
+}
+
+/**
+ * Computes estimated aggregator commission & net bank payout on full gross bill total
+ * (items + packaging, net of any discount) per confirmed Phase 1 accounting rule.
+ */
+export function computeAggregatorPayout(
+  grossBillTotal: number,
+  channel: AggregatorChannel,
+  settings?: Pick<CafeSettings, 'aggregatorConfig'> | null
+): {
+  commissionPercent: number;
+  estimatedCommissionInr: number;
+  estimatedNetPayoutInr: number;
+} {
+  const cfg = resolveAggregatorConfig(settings);
+  const commissionPercent =
+    channel === 'ZOMATO'
+      ? cfg.zomatoCommissionPercent
+      : cfg.swiggyCommissionPercent;
+  const gross = Math.max(0, roundMoney(grossBillTotal));
+  const estimatedCommissionInr = roundMoney((gross * commissionPercent) / 100);
+  const estimatedNetPayoutInr = roundMoney(Math.max(0, gross - estimatedCommissionInr));
+  return {
+    commissionPercent,
+    estimatedCommissionInr,
+    estimatedNetPayoutInr,
+  };
+}
+
+/**
+ * Derives live KDS prep status label for an open bill directly from its embedded
+ * `kds_kot_statuses` map (zero extra Firestore listeners).
+ */
+export function getBillKdsPrepStatus(
+  bill: Pick<Bill, 'kds_kot_statuses'>
+): {
+  state: 'QUEUED' | 'PREPARING' | 'READY';
+  label: string;
+} {
+  const statuses = Object.values(bill.kds_kot_statuses || {}) as KOTStatus[];
+  if (statuses.length === 0) {
+    return { state: 'QUEUED', label: 'Sent to Kitchen' };
+  }
+  if (statuses.every((s) => s === 'FINISHED')) {
+    return { state: 'READY', label: 'Ready for Rider' };
+  }
+  if (statuses.some((s) => s === 'PREPARING' || s === 'FINISHED')) {
+    return { state: 'PREPARING', label: 'Preparing' };
+  }
+  return { state: 'QUEUED', label: 'In Kitchen Queue' };
+}
+
+/**
+ * Determines whether a bill or KOT is a Direct Takeaway/Parcel order (excludes Zomato/Swiggy).
  */
 export function isTakeawayOrder(
-  record?: { order_type?: OrderType; table_id?: string; source?: BillSource } | null
+  record?: {
+    channel?: OrderChannel;
+    order_type?: OrderType;
+    table_id?: string;
+    source?: BillSource;
+    payment_method?: PaymentMethod | null;
+  } | null
 ): boolean {
   if (!record) return false;
+  if (isAggregatorOrder(record)) return false;
   if (record.source === 'ONLINE_TAKEAWAY') return true;
   if (record.order_type === 'TAKEAWAY') return true;
   if (record.order_type === 'DINE_IN') return false;
@@ -147,9 +344,9 @@ export function isTakeawayOrder(
 }
 
 export function isOnlineTakeawayOrder(
-  record?: { source?: BillSource } | null
+  record?: { source?: BillSource; channel?: OrderChannel } | null
 ): boolean {
-  return record?.source === 'ONLINE_TAKEAWAY';
+  return record?.source === 'ONLINE_TAKEAWAY' || record?.channel === 'ONLINE_TAKEAWAY';
 }
 
 export function formatShortPickupBadge(label?: string | null): string {
@@ -161,14 +358,20 @@ export function formatShortPickupBadge(label?: string | null): string {
 
 /**
  * Calculates parcel packaging charges based on cafe settings and active item quantities.
+ * Supports both direct TAKEAWAY and ZOMATO/SWIGGY channels (honoring aggregatorConfig.applyParcelCharge).
  */
 export function calculateParcelCharge(
   items: Array<{ quantity: number; voided?: boolean }>,
-  orderType: OrderType,
-  settings?: Pick<CafeSettings, 'parcelChargeMode' | 'parcelChargeAmount'> | null,
+  orderTypeOrChannel: OrderType | OrderChannel,
+  settings?: Pick<CafeSettings, 'parcelChargeMode' | 'parcelChargeAmount' | 'aggregatorConfig'> | null,
   waived = false
 ): number {
-  if (orderType !== 'TAKEAWAY' || waived) return 0;
+  const isAgg = isAggregatorChannel(orderTypeOrChannel);
+  const isTakeaway =
+    orderTypeOrChannel === 'TAKEAWAY' || orderTypeOrChannel === 'ONLINE_TAKEAWAY';
+  if ((!isTakeaway && !isAgg) || waived) return 0;
+  if (isAgg && !resolveAggregatorConfig(settings).applyParcelCharge) return 0;
+
   const mode = settings?.parcelChargeMode ?? 'PER_ITEM';
   const unitCharge = Math.max(0, Number(settings?.parcelChargeAmount ?? 15) || 0);
   if (mode === 'NONE' || unitCharge <= 0) return 0;
@@ -199,12 +402,20 @@ export function normalizePaymentMethod(
 }
 
 /**
- * Attributes a settled bill's total across Cash, UPI, and Card accurately.
- * Supports both new Split Payment bills (`payment_splits`) and legacy single-method bills.
+ * Attributes a settled bill's total across direct Cash, UPI, and Card accurately.
+ * Aggregator bills (ZOMATO / SWIGGY) ALWAYS return { cash: 0, upi: 0, card: 0 }
+ * so weekly aggregator receivables never contaminate direct cash/UPI/card totals.
  */
 export function getNormalizedBillSplits(
-  bill: Pick<Bill, 'payment_method' | 'payment_splits' | 'total'>
+  bill: Pick<Bill, 'payment_method' | 'payment_splits' | 'total' | 'channel' | 'source' | 'table_id'>
 ): PaymentSplits {
+  if (
+    bill.payment_method === 'ZOMATO' ||
+    bill.payment_method === 'SWIGGY' ||
+    isAggregatorOrder(bill)
+  ) {
+    return { cash: 0, upi: 0, card: 0 };
+  }
   const splits = bill.payment_splits;
   if (
     splits &&
@@ -257,11 +468,18 @@ export function formatSplitBreakdown(
 }
 
 export function formatPaymentLabel(
-  bill: Pick<Bill, 'payment_method' | 'payment_splits'>,
+  bill: Pick<Bill, 'payment_method' | 'payment_splits' | 'channel' | 'source' | 'table_id'>,
   style: 'receipt' | 'compact' | 'ascii' = 'receipt'
 ): string {
+  if (bill.payment_method === 'ZOMATO') return 'Zomato (Prepaid)';
+  if (bill.payment_method === 'SWIGGY') return 'Swiggy (Prepaid)';
   const normalized = normalizePaymentMethod(bill.payment_method);
-  if (!normalized) return '';
+  if (!normalized) {
+    const ch = getOrderChannel(bill);
+    if (ch === 'ZOMATO') return 'Zomato (Prepaid)';
+    if (ch === 'SWIGGY') return 'Swiggy (Prepaid)';
+    return '';
+  }
   if (normalized === 'Split') {
     const breakdown = formatSplitBreakdown(bill.payment_splits, style);
     return breakdown ? `Split (${breakdown})` : 'Split';
@@ -274,7 +492,8 @@ export function computeBillTotals(
   discountType: DiscountType,
   discountValue: number,
   parcelCharge = 0,
-  taxConfig?: Partial<TaxConfig> | null
+  taxConfig?: Partial<TaxConfig> | null,
+  gstPaidByAggregator = false
 ): {
   subtotal: number;
   parcel_charge: number;
@@ -286,6 +505,26 @@ export function computeBillTotals(
   sgst_amount: number;
   total: number;
 } {
+  if (gstPaidByAggregator) {
+    const result = calculateGstTotals(
+      items,
+      discountType,
+      discountValue,
+      parcelCharge,
+      { taxMode: 'NONE', gstRatePercent: 0 }
+    );
+    return {
+      subtotal: result.subtotal,
+      parcel_charge: result.parcel_charge,
+      discount_amount: result.discount_amount,
+      tax_mode: 'NONE',
+      gst_rate_percent: 0,
+      taxable_value: 0,
+      cgst_amount: 0,
+      sgst_amount: 0,
+      total: result.total,
+    };
+  }
   const result = calculateGstTotals(
     items,
     discountType,
@@ -332,13 +571,20 @@ export function buildThermalReceiptText(bill: Bill, settings: CafeSettings): str
     minute: '2-digit',
   });
 
+  const channel = getOrderChannel(bill);
+  const isAgg = isAggregatorChannel(channel);
+  const aggLabel = isAgg
+    ? formatAggregatorLabel(channel, bill.aggregatorOrderId, formatBillNumber(bill))
+    : '';
   const takeaway = isTakeawayOrder(bill);
   const parcelLabel = `PARCEL ${bill.token_number || ''}`.trim();
   const tokenLabel = bill.token_number ? `${parcelLabel} (TAKEAWAY)` : 'PARCEL TAKEAWAY';
-  const normalizedMode = normalizePaymentMethod(bill.payment_method);
+  const normalizedMode = isAgg ? `${channel} PREPAID` : normalizePaymentMethod(bill.payment_method);
   const paymentSummaryAscii = formatPaymentLabel(bill, 'ascii');
   const parcelCharge = roundMoney(Math.max(0, bill.parcel_charge || 0));
-  const taxCfg = resolveBillTaxConfig(bill, settings);
+  const taxCfg = isAgg || bill.gstPaidByAggregator
+    ? { taxMode: 'NONE' as TaxMode, gstRatePercent: 0 }
+    : resolveBillTaxConfig(bill, settings);
   const halfRateLabel = formatHalfGstRate(taxCfg.gstRatePercent);
   const taxableVal = getBillTaxableValue(bill);
   const inclusiveNote = getInclusiveTaxBannerText(taxCfg);
@@ -347,14 +593,15 @@ export function buildThermalReceiptText(bill: Bill, settings: CafeSettings): str
   const lines: string[] = [
     center(settings.cafeName.toUpperCase()),
     center(settings.address),
-    taxCfg.taxMode !== 'NONE' && settings.gstin ? center(`GSTIN: ${settings.gstin}`) : '',
+    (taxCfg.taxMode !== 'NONE' || isAgg) && settings.gstin ? center(`GSTIN: ${settings.gstin}`) : '',
     eqDivider,
-    takeaway ? center(tokenLabel) : '',
-    takeaway ? divider : '',
+    isAgg ? center(aggLabel) : takeaway ? center(tokenLabel) : '',
+    isAgg && bill.riderOtp ? center(`RIDER OTP: ${bill.riderOtp}`) : '',
+    isAgg || takeaway ? divider : '',
     bill.invoice_number ? row('Invoice:', bill.invoice_number) : '',
     row(
       bill.invoice_number ? `Order: ${formatBillNumber(bill)}` : `Bill: ${primaryRef}`,
-      takeaway ? parcelLabel : `Table: ${bill.table_id}`
+      isAgg ? channel : takeaway ? parcelLabel : `Table: ${bill.table_id}`
     ),
     row(`Guest: ${bill.customer_name}`, normalizedMode || bill.status),
     `Date: ${dateStr}`,
@@ -364,7 +611,7 @@ export function buildThermalReceiptText(bill: Bill, settings: CafeSettings): str
   const activeItems = bill.items.filter((i) => !i.voided);
   for (const item of activeItems) {
     const lineTotal = roundMoney(item.unit_price * item.quantity);
-    const exemptTag = item.taxExempt && taxCfg.taxMode !== 'NONE' ? ' (0%)' : '';
+    const exemptTag = !isAgg && item.taxExempt && taxCfg.taxMode !== 'NONE' ? ' (0%)' : '';
     lines.push(row(`${item.quantity}x ${item.name}${exemptTag}`, `Rs.${lineTotal.toFixed(2)}`));
     if (item.modifiers.length > 0) {
       lines.push(`   (${item.modifiers.map((m) => m.optionLabel).join(', ')})`);
@@ -388,15 +635,21 @@ export function buildThermalReceiptText(bill: Bill, settings: CafeSettings): str
     lines.push(row(`SGST (${halfRateLabel})`, `Rs.${bill.sgst_amount.toFixed(2)}`));
   }
   lines.push(eqDivider);
-  lines.push(row('GRAND TOTAL', `Rs.${bill.total.toFixed(2)}`));
+  lines.push(row(isAgg ? 'ORDER TOTAL' : 'GRAND TOTAL', `Rs.${bill.total.toFixed(2)}`));
   if (inclusiveNote) {
     lines.push(center(inclusiveNote));
   }
   if (paymentSummaryAscii) {
     lines.push(`Payment: ${paymentSummaryAscii}`);
   }
+  if (isAgg || bill.gstPaidByAggregator) {
+    lines.push(divider);
+    lines.push(center('Delivery Partner Order'));
+    lines.push(center('GST collected & remitted by'));
+    lines.push(center('Aggregator u/s 9(5) CGST Act'));
+  }
   lines.push(eqDivider);
-  lines.push(center('Thank you for dining with us!'));
+  lines.push(center(isAgg ? 'Packed fresh for delivery!' : 'Thank you for dining with us!'));
   lines.push(center('Powered by BrewOS'));
   lines.push('\n\n');
 

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bike,
   Bluetooth,
   Calendar,
   Check,
@@ -28,7 +29,11 @@ import {
   fetchAuditLogsForReportOnce,
   fetchExpensesByDateOnce,
 } from '../../services/db';
-import { formatINR, getLocalDateKey } from '../../utils/billing';
+import {
+  formatINR,
+  getLocalDateKey,
+  resolveAggregatorConfig,
+} from '../../utils/billing';
 import {
   buildZReportThermalText,
   buildZReportWhatsAppText,
@@ -115,9 +120,16 @@ export function ZReportModal({
         paidBills,
         auditLogs,
         openBills,
-        dayExpenses
+        dayExpenses,
+        settings
       ),
-    [selectedDate, paidBills, auditLogs, openBills, dayExpenses]
+    [selectedDate, paidBills, auditLogs, openBills, dayExpenses, settings]
+  );
+
+  const showAggregatorCard = useMemo(
+    () =>
+      summary.aggregatorOrdersCount > 0 || resolveAggregatorConfig(settings).enabled,
+    [summary.aggregatorOrdersCount, settings]
   );
 
   const whatsAppUrl = useMemo(
@@ -351,6 +363,12 @@ export function ZReportModal({
                   <p className="text-xs text-[#CFC7B9] mt-0.5">
                     Dine-In: <strong className="text-white">{summary.dineInBillsCount}</strong> · Takeaway:{' '}
                     <strong className="text-white">{summary.takeawayBillsCount}</strong>
+                    {summary.aggregatorOrdersCount > 0 && (
+                      <>
+                        {' '}· Delivery:{' '}
+                        <strong className="text-white">{summary.aggregatorOrdersCount}</strong>
+                      </>
+                    )}
                   </p>
                 </div>
               </div>
@@ -474,6 +492,92 @@ export function ZReportModal({
                 </div>
               </section>
 
+              {/* Delivery Aggregator Receivables (Isolated Weekly Bank Payout) */}
+              {showAggregatorCard && (
+                <section className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Bike className="w-4 h-4 text-[#E23744] shrink-0" />
+                      <div>
+                        <h3 className="text-sm font-bold text-[#1C1613]">
+                          Delivery Aggregator Receivables (Weekly Payout)
+                        </h3>
+                        <p className="text-xs text-[#6E6359]">
+                          Excluded from Cash Drawer — settled weekly to bank; GST handled u/s 9(5).
+                        </p>
+                      </div>
+                    </div>
+                    <span className="font-mono text-xs font-bold text-[#1C1613] tabular-nums">
+                      {summary.aggregatorOrdersCount}{' '}
+                      {summary.aggregatorOrdersCount === 1 ? 'order' : 'orders'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#E23744] text-white text-[11px] font-bold">
+                          ZOMATO
+                        </span>
+                        <span className="font-mono text-xs text-[#6E6359] tabular-nums">
+                          {summary.zomatoOrdersCount} orders
+                        </span>
+                      </div>
+                      <div className="flex items-baseline justify-between pt-1 text-xs">
+                        <span className="text-[#6E6359]">Gross Sales</span>
+                        <span className="font-mono font-bold text-[#1C1613] tabular-nums">
+                          {formatINR(summary.zomatoGross)}
+                        </span>
+                      </div>
+                      <div className="flex items-baseline justify-between text-xs">
+                        <span className="text-[#6E6359]">Est. Net Payout</span>
+                        <span className="font-mono font-bold text-[#15803D] tabular-nums">
+                          {formatINR(summary.zomatoEstPayout)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FC8019] text-white text-[11px] font-bold">
+                          SWIGGY
+                        </span>
+                        <span className="font-mono text-xs text-[#6E6359] tabular-nums">
+                          {summary.swiggyOrdersCount} orders
+                        </span>
+                      </div>
+                      <div className="flex items-baseline justify-between pt-1 text-xs">
+                        <span className="text-[#6E6359]">Gross Sales</span>
+                        <span className="font-mono font-bold text-[#1C1613] tabular-nums">
+                          {formatINR(summary.swiggyGross)}
+                        </span>
+                      </div>
+                      <div className="flex items-baseline justify-between text-xs">
+                        <span className="text-[#6E6359]">Est. Net Payout</span>
+                        <span className="font-mono font-bold text-[#15803D] tabular-nums">
+                          {formatINR(summary.swiggyEstPayout)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-[#6E6359]">
+                      Est. Commission:{' '}
+                      <strong className="font-mono text-[#B91C1C] tabular-nums">
+                        -{formatINR(summary.aggregatorCommissionTotal)}
+                      </strong>
+                    </span>
+                    <span className="font-bold text-[#15803D]">
+                      Total Est. Net Bank Payout:{' '}
+                      <span className="font-mono tabular-nums">
+                        {formatINR(summary.aggregatorNetPayoutTotal)}
+                      </span>
+                    </span>
+                  </div>
+                </section>
+              )}
+
               {/* Sales & Tax Breakdown */}
               <section className="bg-white rounded-2xl border border-[#E7E2D8] p-4 space-y-2.5">
                 <h3 className="text-sm font-bold text-[#1C1613]">Sales &amp; Tax Summary</h3>
@@ -497,25 +601,28 @@ export function ZReportModal({
                     </span>
                   </div>
                   <div className="flex justify-between pt-1.5 border-t border-[#F0EBE2]">
-                    <span>CGST</span>
+                    <span>Direct Cafe CGST</span>
                     <span className="font-mono tabular-nums text-[#1C1613]">
                       {formatINR(summary.cgstTotal)}
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span>SGST</span>
+                    <span>Direct Cafe SGST</span>
                     <span className="font-mono tabular-nums text-[#1C1613]">
                       {formatINR(summary.sgstTotal)}
                     </span>
                   </div>
                   <div className="flex justify-between font-semibold text-[#1C1613]">
-                    <span>Total GST</span>
+                    <span>
+                      Total Direct GST
+                      {summary.aggregatorOrdersCount > 0 ? ' (Sec 9(5) excl.)' : ''}
+                    </span>
                     <span className="font-mono tabular-nums">
                       {formatINR(summary.totalGst)}
                     </span>
                   </div>
                   <div className="flex justify-between text-sm font-bold text-[#1C1613] pt-2 border-t border-[#EAE4D9]">
-                    <span>Grand Total Collected</span>
+                    <span>Grand Total Sales (All Channels)</span>
                     <span className="font-mono tabular-nums">
                       {formatINR(summary.grandTotalCollected)}
                     </span>

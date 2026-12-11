@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bike,
   Check,
   Clock,
   Coffee,
@@ -46,7 +47,9 @@ import {
   slugifyCafeName,
   triggerCsvDownload,
 } from '../../utils/analytics';
-import { formatINR } from '../../utils/billing';
+import { usePortalData } from '../../context/PortalDataProvider';
+import { formatINR, resolveAggregatorConfig } from '../../utils/billing';
+import { computeDishCogs } from '../../utils/inventoryMath';
 
 type AnalyticsSubTab = 'OVERVIEW' | 'MENU' | 'VIP' | 'GST';
 
@@ -129,9 +132,54 @@ export function AnalyticsDashboardTab({
   cafe: CafeDoc;
   onNavigateSettings?: () => void;
 }) {
+  const { cafeInventory } = usePortalData();
+
   // Confirmed Phase 1 preference: Default to Last 7 Days (rich heatmap, max 7 reads)
   const [rangePreset, setRangePreset] = useState<AnalyticsRangePreset>('7D');
   const [subTab, setSubTab] = useState<AnalyticsSubTab>('OVERVIEW');
+
+  const recipeMarginInsights = useMemo(() => {
+    const mapped: Array<{
+      id: string;
+      name: string;
+      category: string;
+      price: number;
+      costInr: number;
+      marginInr: number;
+      marginPercent: number;
+    }> = [];
+    for (const item of cafe.menuItems) {
+      const cogs = computeDishCogs(item, cafeInventory);
+      if (!cogs.hasRecipe) continue;
+      mapped.push({
+        id: item.id,
+        name: item.name,
+        category: item.category,
+        price: item.price,
+        costInr: cogs.costInr,
+        marginInr: cogs.marginInr,
+        marginPercent: cogs.marginPercent,
+      });
+    }
+    const highestMargin = [...mapped]
+      .sort((a, b) => b.marginPercent - a.marginPercent || b.marginInr - a.marginInr)
+      .slice(0, 5);
+    const lowMarginWatchlist = mapped
+      .filter((m) => m.marginPercent < 55)
+      .sort((a, b) => a.marginPercent - b.marginPercent)
+      .slice(0, 8);
+    const avgMarginPct =
+      mapped.length > 0
+        ? Math.round(mapped.reduce((sum, m) => sum + m.marginPercent, 0) / mapped.length)
+        : 0;
+    return {
+      mappedCount: mapped.length,
+      totalCount: cafe.menuItems.length,
+      avgMarginPct,
+      highestMargin,
+      lowMarginWatchlist,
+    };
+  }, [cafe.menuItems, cafeInventory]);
 
   const [summaries, setSummaries] = useState<DailySummaryDoc[]>([]);
   const [loadingSummaries, setLoadingSummaries] = useState(true);
@@ -513,6 +561,9 @@ export function AnalyticsDashboardTab({
                 {analytics.onlineTakeawayCount > 0
                   ? ` (${analytics.onlineTakeawayCount} Online)`
                   : ''}
+                {analytics.totalAggregatorOrders > 0
+                  ? ` · ${analytics.totalAggregatorOrders} Delivery`
+                  : ''}
               </p>
             </div>
 
@@ -625,6 +676,101 @@ export function AnalyticsDashboardTab({
               </div>
             </div>
           </div>
+
+          {/* Direct vs. Aggregator Channel Performance (0 extra reads — from dailySummaries) */}
+          {(analytics.totalAggregatorOrders > 0 ||
+            resolveAggregatorConfig(cafe.settings).enabled) && (
+            <section className="bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-[#1C1613] flex items-center gap-2">
+                    <Bike className="w-4 h-4 text-[#E23744] shrink-0" />
+                    <span>Direct vs. Aggregator Channel Performance</span>
+                  </h3>
+                  <p className="text-xs text-[#6E6359]">
+                    Compare zero-commission direct cafe sales against Zomato &amp; Swiggy estimated net bank payouts
+                  </p>
+                </div>
+                {analytics.grossRevenue > 0 && (
+                  <span className="text-xs font-mono font-semibold text-[#15803D] tabular-nums">
+                    Direct Share:{' '}
+                    {Math.round((analytics.directRevenue / analytics.grossRevenue) * 100)}%
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-4 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#1C1613]">
+                      Direct (Dine-In + Takeaway)
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-[#15803D] text-[11px] font-bold">
+                      0% Comm.
+                    </span>
+                  </div>
+                  <p className="font-mono text-xl font-bold text-[#1C1613] tabular-nums">
+                    {formatINR(analytics.directRevenue)}
+                  </p>
+                  <p className="text-xs text-[#6E6359] font-mono tabular-nums">
+                    {analytics.directOrders} orders · 100% retained
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-4 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#E23744] text-white text-[11px] font-bold">
+                      ZOMATO
+                    </span>
+                    <span className="text-xs font-mono text-[#6E6359] tabular-nums">
+                      {analytics.zomatoOrders} orders
+                    </span>
+                  </div>
+                  <p className="font-mono text-xl font-bold text-[#1C1613] tabular-nums">
+                    {formatINR(analytics.zomatoRevenue)}
+                  </p>
+                  <p className="text-xs text-[#15803D] font-mono font-semibold tabular-nums">
+                    Est. Net Payout {formatINR(analytics.zomatoEstPayout)}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-4 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FC8019] text-white text-[11px] font-bold">
+                      SWIGGY
+                    </span>
+                    <span className="text-xs font-mono text-[#6E6359] tabular-nums">
+                      {analytics.swiggyOrders} orders
+                    </span>
+                  </div>
+                  <p className="font-mono text-xl font-bold text-[#1C1613] tabular-nums">
+                    {formatINR(analytics.swiggyRevenue)}
+                  </p>
+                  <p className="text-xs text-[#15803D] font-mono font-semibold tabular-nums">
+                    Est. Net Payout {formatINR(analytics.swiggyEstPayout)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-[#F0EBE2] flex flex-wrap items-center justify-between gap-3 text-xs">
+                <span className="text-[#6E6359]">
+                  Aggregator Gross:{' '}
+                  <strong className="font-mono text-[#1C1613] tabular-nums">
+                    {formatINR(analytics.totalAggregatorRevenue)}
+                  </strong>{' '}
+                  ({analytics.totalAggregatorOrders} orders)
+                </span>
+                <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums">
+                  <span className="text-[#B91C1C] font-semibold">
+                    Est. Commission: -{formatINR(analytics.aggregatorCommissionEst)}
+                  </span>
+                  <span className="text-[#15803D] font-bold">
+                    Est. Net Bank Payout: {formatINR(analytics.totalAggregatorNetPayout)}
+                  </span>
+                </div>
+              </div>
+            </section>
+          )}
 
           {/* Peak-Hour & Day-of-Week Heatmap (7 rows Mon-Sun x 16 cols 8 AM-11 PM) */}
           <section className="bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
@@ -974,6 +1120,108 @@ export function AnalyticsDashboardTab({
               </div>
             )}
           </section>
+
+          {/* Recipe Food Cost & Margin Insights (0 extra reads — computed from Inventory recipes) */}
+          <section className="bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#1C1613]">
+                  Recipe Food Cost &amp; Margin Insights
+                </h3>
+                <p className="text-xs text-[#6E6359]">
+                  Computed live from mapped ingredient recipes in Inventory (0 extra database reads)
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
+                <span className="px-2.5 py-1 rounded-lg bg-[#FAF8F4] border border-[#E7E2D8] text-[#1C1613] font-semibold">
+                  {recipeMarginInsights.mappedCount} / {recipeMarginInsights.totalCount} dishes mapped
+                </span>
+                {recipeMarginInsights.mappedCount > 0 && (
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[#15803D] font-bold">
+                    Avg {recipeMarginInsights.avgMarginPct}% margin
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {recipeMarginInsights.mappedCount === 0 ? (
+              <p className="text-xs text-[#6E6359] py-6 text-center">
+                Map dish recipes in Admin → Inventory → Recipes &amp; COGS to unlock live food cost and profit margin rankings.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {/* Highest-Margin Mapped Dishes */}
+                <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-bold text-[#1C1613] flex items-center gap-1.5">
+                      <TrendingUp className="w-4 h-4 text-[#15803D]" />
+                      <span>Highest-Margin Mapped Dishes</span>
+                    </h4>
+                    <span className="text-xs text-[#6E6359]">Top {recipeMarginInsights.highestMargin.length}</span>
+                  </div>
+                  <div className="divide-y divide-[#EAE4D9] bg-white rounded-xl border border-[#EAE4D9]">
+                    {recipeMarginInsights.highestMargin.map((dish) => (
+                      <div
+                        key={dish.id}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#1C1613] truncate">
+                            {dish.name}
+                          </p>
+                          <p className="text-[11px] text-[#6E6359] font-mono tabular-nums">
+                            Sell {formatINR(dish.price)} · Cost {formatINR(Math.round(dish.costInr))} · Profit {formatINR(Math.round(dish.marginInr))}
+                          </p>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[#15803D] font-mono text-xs font-bold tabular-nums shrink-0">
+                          {Math.round(dish.marginPercent)}%
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Low-Margin Watchlist (<55%) */}
+                <div className="rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-bold text-[#1C1613] flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-[#B91C1C]" />
+                      <span>Low-Margin Watchlist (&lt;55%)</span>
+                    </h4>
+                    <span className="text-xs font-mono tabular-nums text-[#6E6359]">
+                      {recipeMarginInsights.lowMarginWatchlist.length} flagged
+                    </span>
+                  </div>
+                  {recipeMarginInsights.lowMarginWatchlist.length === 0 ? (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-5 text-center text-xs font-medium text-[#15803D]">
+                      All {recipeMarginInsights.mappedCount} mapped dishes maintain a healthy 55%+ gross margin.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#EAE4D9] bg-white rounded-xl border border-[#EAE4D9]">
+                      {recipeMarginInsights.lowMarginWatchlist.map((dish) => (
+                        <div
+                          key={dish.id}
+                          className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#1C1613] truncate">
+                              {dish.name}
+                            </p>
+                            <p className="text-[11px] text-[#6E6359] font-mono tabular-nums">
+                              Sell {formatINR(dish.price)} · Cost {formatINR(Math.round(dish.costInr))} · Profit {formatINR(Math.round(dish.marginInr))}
+                            </p>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-[#B91C1C] font-mono text-xs font-bold tabular-nums shrink-0">
+                            {Math.round(dish.marginPercent)}%
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
         </div>
       )}
 
@@ -1201,7 +1449,7 @@ export function AnalyticsDashboardTab({
                   One-Tap CA / GST Report Export (.csv)
                 </h3>
                 <p className="text-xs text-[#6E6359]">
-                  Fetches settled bills strictly on click for the selected month. Includes exact CGST 2.5%, SGST 2.5%, Parcel Charge, Discounts, Split Payment Cash/UPI/Card columns, and a Monthly Totals row.
+                  Fetches settled bills strictly on click for the selected month. Separates Direct Cafe Taxable/CGST/SGST from Zomato &amp; Swiggy ECO Section 9(5) sales for clean GSTR-1 / GSTR-3B filing, alongside Channel, Aggregator Order ID, Est. Commission, Est. Net Payout, Split Payments, and a Monthly Totals row.
                 </p>
               </div>
 

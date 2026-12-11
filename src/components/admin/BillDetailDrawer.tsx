@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowRightLeft,
   Ban,
+  Bike,
   Bluetooth,
   CheckCircle2,
   GitMerge,
@@ -20,6 +21,7 @@ import {
   DiscountType,
   PaymentSplits,
 } from '../../types/brewos';
+import { usePortalData } from '../../context/PortalDataProvider';
 import {
   cancelTakeawayBillAtomic,
   mergeBillsAtomic,
@@ -27,14 +29,20 @@ import {
   transferBillTableAtomic,
   updateBillDiscount,
   voidBillItemAtomic,
+  wasKotInventoryDeductedOnce,
 } from '../../services/db';
+import { hasDishRecipeMapping } from '../../utils/inventoryMath';
 import {
   buildThermalReceiptText,
   buildWhatsAppBillUrl,
+  computeAggregatorPayout,
   computeBillTotals,
+  formatAggregatorLabel,
   formatBillNumber,
   formatINR,
   formatPrimaryInvoiceNumber,
+  getOrderChannel,
+  isAggregatorChannel,
   isOnlineTakeawayOrder,
   isTakeawayOrder,
   normalizePaymentMethod,
@@ -94,9 +102,46 @@ export function BillDetailDrawer({
   const [showTransfer, setShowTransfer] = useState(false);
   const [transferTarget, setTransferTarget] = useState(bill.table_id);
 
+  const { cafeInventory } = usePortalData();
+
   // Void Item Modal
   const [voidTargetUid, setVoidTargetUid] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState('');
+  const [voidStockAction, setVoidStockAction] = useState<'WASTAGE' | 'RETURN_TO_STOCK'>('WASTAGE');
+  const [voidHasDeductedRecipe, setVoidHasDeductedRecipe] = useState(false);
+  const [checkingVoidStock, setCheckingVoidStock] = useState(false);
+
+  const voidTargetItem = useMemo(
+    () => (voidTargetUid ? bill.items.find((i) => i.uid === voidTargetUid) || null : null),
+    [bill.items, voidTargetUid]
+  );
+
+  useEffect(() => {
+    if (!voidTargetItem) {
+      setVoidHasDeductedRecipe(false);
+      setCheckingVoidStock(false);
+      return;
+    }
+    const mapped = hasDishRecipeMapping(voidTargetItem.menu_item_id, cafeInventory);
+    if (!mapped || !voidTargetItem.kot_id) {
+      setVoidHasDeductedRecipe(false);
+      setCheckingVoidStock(false);
+      return;
+    }
+    let active = true;
+    setCheckingVoidStock(true);
+    setVoidStockAction('WASTAGE');
+    void wasKotInventoryDeductedOnce(voidTargetItem.kot_id)
+      .then((deducted) => {
+        if (active) setVoidHasDeductedRecipe(deducted);
+      })
+      .finally(() => {
+        if (active) setCheckingVoidStock(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [voidTargetItem, cafeInventory]);
 
   // Cancel / No-Show Takeaway Modal
   const [showCancelTakeaway, setShowCancelTakeaway] = useState(false);
@@ -143,10 +188,16 @@ export function BillDetailDrawer({
   }, [bill.items, discountType, discountValue, isCashier]);
 
   const parcelCharge = roundMoney(Math.max(0, bill.parcel_charge || 0));
+  const orderChannel = getOrderChannel(bill);
+  const aggChannel = isAggregatorChannel(orderChannel) ? orderChannel : null;
+  const isAgg = Boolean(aggChannel);
   const takeaway = isTakeawayOrder(bill);
   const billTaxConfig = useMemo(
-    () => resolveBillTaxConfig(bill, cafe.settings),
-    [bill, cafe.settings]
+    () =>
+      isAgg
+        ? { taxMode: 'NONE' as const, gstRatePercent: 0 }
+        : resolveBillTaxConfig(bill, cafe.settings),
+    [bill, cafe.settings, isAgg]
   );
   const halfGstLabel = formatHalfGstRate(billTaxConfig.gstRatePercent);
 
@@ -157,9 +208,18 @@ export function BillDetailDrawer({
         discountType,
         sanitizedDiscountValue,
         parcelCharge,
-        billTaxConfig
+        billTaxConfig,
+        isAgg
       ),
-    [bill.items, discountType, sanitizedDiscountValue, parcelCharge, billTaxConfig]
+    [bill.items, discountType, sanitizedDiscountValue, parcelCharge, billTaxConfig, isAgg]
+  );
+
+  const aggPayout = useMemo(
+    () =>
+      aggChannel
+        ? computeAggregatorPayout(previewTotals.total, aggChannel, cafe.settings)
+        : null,
+    [aggChannel, previewTotals.total, cafe.settings]
   );
 
   // Parse Split Payment fields safely
@@ -198,14 +258,24 @@ export function BillDetailDrawer({
       discount_type: discountType,
       discount_value: sanitizedDiscountValue,
       ...previewTotals,
-      payment_method: paymentMethod,
-      payment_splits: paymentMethod === 'Split' ? parsedSplits.splits : null,
+      payment_method: aggChannel || paymentMethod,
+      payment_splits:
+        aggChannel || paymentMethod !== 'Split' ? null : parsedSplits.splits,
+      ...(aggPayout
+        ? {
+            gstPaidByAggregator: true,
+            estimatedCommissionInr: aggPayout.estimatedCommissionInr,
+            estimatedNetPayoutInr: aggPayout.estimatedNetPayoutInr,
+          }
+        : {}),
     }),
     [
       bill,
       discountType,
       sanitizedDiscountValue,
       previewTotals,
+      aggChannel,
+      aggPayout,
       paymentMethod,
       parsedSplits.splits,
     ]
@@ -221,11 +291,12 @@ export function BillDetailDrawer({
       ? parsedSplits.splits.upi
       : 0;
   const shouldShowUpiSection =
-    (paymentMethod === 'UPI' && previewTotals.total > 0) ||
-    (paymentMethod === 'Split' && parsedSplits.splits.upi > 0);
+    !isAgg &&
+    ((paymentMethod === 'UPI' && previewTotals.total > 0) ||
+      (paymentMethod === 'Split' && parsedSplits.splits.upi > 0));
 
   const canSettle =
-    !busy && (paymentMethod !== 'Split' || parsedSplits.isValidToSettle);
+    !busy && (isAgg || paymentMethod !== 'Split' || parsedSplits.isValidToSettle);
 
   const fillRemainingFor = (target: 'cash' | 'upi' | 'card') => {
     const otherSum =
@@ -267,10 +338,10 @@ export function BillDetailDrawer({
     try {
       await settleBillAtomic(
         bill,
-        paymentMethod,
+        aggChannel || paymentMethod,
         discountType,
         sanitizedDiscountValue,
-        paymentMethod === 'Split' ? parsedSplits.splits : null,
+        aggChannel || paymentMethod !== 'Split' ? null : parsedSplits.splits,
         cafe.settings
       );
       onClose();
@@ -313,9 +384,16 @@ export function BillDetailDrawer({
     if (!voidTargetUid || voidReason.trim().length < 3) return;
     setBusy(true);
     try {
-      await voidBillItemAtomic(bill, voidTargetUid, voidReason.trim(), role);
+      await voidBillItemAtomic(
+        bill,
+        voidTargetUid,
+        voidReason.trim(),
+        role,
+        voidHasDeductedRecipe ? voidStockAction : 'NONE'
+      );
       setVoidTargetUid(null);
       setVoidReason('');
+      setVoidHasDeductedRecipe(false);
     } finally {
       setBusy(false);
     }
@@ -351,7 +429,29 @@ export function BillDetailDrawer({
         <div className="px-5 py-4 border-b border-[#EAE4D9] flex items-start justify-between gap-3 bg-[#FAF8F4]">
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              {takeaway ? (
+              {aggChannel ? (
+                <>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-white font-mono text-sm font-bold tracking-tight whitespace-nowrap ${
+                      aggChannel === 'ZOMATO' ? 'bg-[#E23744]' : 'bg-[#FC8019]'
+                    }`}
+                  >
+                    <Bike className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {formatAggregatorLabel(
+                        aggChannel,
+                        bill.aggregatorOrderId,
+                        formatBillNumber(bill)
+                      )}
+                    </span>
+                  </span>
+                  {bill.riderOtp && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#1C1613] text-white font-mono text-xs font-bold tabular-nums whitespace-nowrap">
+                      Rider OTP: {bill.riderOtp}
+                    </span>
+                  )}
+                </>
+              ) : takeaway ? (
                 <>
                   {isOnlineTakeawayOrder(bill) && (
                     <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#9A4D1A] text-white text-xs font-bold">
@@ -372,7 +472,11 @@ export function BillDetailDrawer({
               </span>
               <span className="text-xs text-[#9A4D1A] font-medium">
                 ·{' '}
-                {bill.source === 'ONLINE_TAKEAWAY'
+                {aggChannel === 'ZOMATO'
+                  ? 'Zomato Delivery'
+                  : aggChannel === 'SWIGGY'
+                  ? 'Swiggy Delivery'
+                  : bill.source === 'ONLINE_TAKEAWAY'
                   ? `Online Takeaway${bill.pickup_time_label ? ` (${bill.pickup_time_label})` : ''}`
                   : bill.source === 'QR'
                   ? 'QR Order'
@@ -400,49 +504,47 @@ export function BillDetailDrawer({
           </button>
         </div>
 
-        {/* Table & Takeaway Operations Bar */}
-        {(!takeaway || otherBillsOnSameTable.length > 0 || takeaway) && (
-          <div className="px-5 py-2.5 border-b border-[#EAE4D9] bg-white flex flex-wrap gap-2">
-            {!takeaway && (
-              <button
-                type="button"
-                onClick={() => {
-                  setTransferTarget(bill.table_id);
-                  setShowTransfer(true);
-                }}
-                className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
-              >
-                <ArrowRightLeft className="w-3.5 h-3.5 text-[#9A4D1A]" />
-                <span>Transfer Table</span>
-              </button>
-            )}
+        {/* Table, Takeaway & Delivery Operations Bar */}
+        <div className="px-5 py-2.5 border-b border-[#EAE4D9] bg-white flex flex-wrap gap-2">
+          {!takeaway && !isAgg && (
+            <button
+              type="button"
+              onClick={() => {
+                setTransferTarget(bill.table_id);
+                setShowTransfer(true);
+              }}
+              className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5 text-[#9A4D1A]" />
+              <span>Transfer Table</span>
+            </button>
+          )}
 
-            {otherBillsOnSameTable.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowMerge(true)}
-                className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
-              >
-                <GitMerge className="w-3.5 h-3.5 text-[#9A4D1A]" />
-                <span>Merge Bills ({otherBillsOnSameTable.length} other)</span>
-              </button>
-            )}
+          {!isAgg && otherBillsOnSameTable.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowMerge(true)}
+              className="min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] hover:bg-[#F3EFE8] text-xs font-semibold text-[#1C1613] flex items-center gap-1.5"
+            >
+              <GitMerge className="w-3.5 h-3.5 text-[#9A4D1A]" />
+              <span>Merge Bills ({otherBillsOnSameTable.length} other)</span>
+            </button>
+          )}
 
-            {takeaway && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCancelReason('Customer No-Show');
-                  setShowCancelTakeaway(true);
-                }}
-                className="min-h-[44px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-[#B91C1C] flex items-center gap-1.5"
-              >
-                <Ban className="w-3.5 h-3.5" />
-                <span>Cancel / No-Show</span>
-              </button>
-            )}
-          </div>
-        )}
+          {(takeaway || isAgg) && (
+            <button
+              type="button"
+              onClick={() => {
+                setCancelReason(isAgg ? 'Aggregator Order Cancelled' : 'Customer No-Show');
+                setShowCancelTakeaway(true);
+              }}
+              className="min-h-[44px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-[#B91C1C] flex items-center gap-1.5"
+            >
+              <Ban className="w-3.5 h-3.5" />
+              <span>{isAgg ? 'Cancel Delivery Order' : 'Cancel / No-Show'}</span>
+            </button>
+          )}
+        </div>
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
@@ -595,30 +697,78 @@ export function BillDetailDrawer({
             )}
           </div>
 
-          {/* Payment Method, Split Inputs, Dynamic UPI QR & Tax Totals */}
+          {/* Payment Method / Prepaid Aggregator Receivable & Tax Totals */}
           <div className="rounded-xl border border-[#E7E2D8] bg-white p-4 space-y-4">
-            <div className="space-y-2.5">
-              <h4 className="text-sm font-bold text-[#1C1613]">Payment Mode</h4>
-              <div className="grid grid-cols-4 gap-2">
-                {PAYMENT_MODES.map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => setPaymentMethod(mode)}
-                    className={`min-h-[44px] rounded-xl text-xs font-bold border transition-colors ${
-                      paymentMethod === mode
-                        ? 'bg-[#9A4D1A] border-[#9A4D1A] text-white'
-                        : 'bg-[#FBF9F5] border-[#E2DACD] text-[#1C1613] hover:bg-[#F3EFE8]'
+            {aggChannel && aggPayout ? (
+              <div className="rounded-xl border border-[#E7E2D8] bg-[#FAF8F4] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#1C1613] flex items-center gap-1.5">
+                    <Bike
+                      className={`w-4 h-4 shrink-0 ${
+                        aggChannel === 'ZOMATO' ? 'text-[#E23744]' : 'text-[#FC8019]'
+                      }`}
+                    />
+                    <span>Prepaid Aggregator Receivable ({aggChannel})</span>
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-bold text-white whitespace-nowrap ${
+                      aggChannel === 'ZOMATO' ? 'bg-[#E23744]' : 'bg-[#FC8019]'
                     }`}
                   >
-                    {mode}
-                  </button>
-                ))}
+                    Weekly Payout
+                  </span>
+                </div>
+
+                <div className="space-y-1 text-xs">
+                  <div className="flex justify-between text-[#6E6359]">
+                    <span>Gross Order Total</span>
+                    <span className="font-mono font-semibold text-[#1C1613] tabular-nums">
+                      {formatINR(previewTotals.total)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[#6E6359]">
+                    <span>Est. Commission ({aggPayout.commissionPercent}%)</span>
+                    <span className="font-mono font-semibold text-[#B91C1C] tabular-nums">
+                      -{formatINR(aggPayout.estimatedCommissionInr)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between pt-1.5 border-t border-[#EAE4D9] font-bold text-[#15803D]">
+                    <span>Est. Net Bank Payout</span>
+                    <span className="font-mono tabular-nums">
+                      {formatINR(aggPayout.estimatedNetPayoutInr)}
+                    </span>
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-[#6E6359] leading-relaxed pt-1 border-t border-[#EAE4D9]">
+                  GST collected &amp; remitted by {aggChannel === 'ZOMATO' ? 'Zomato' : 'Swiggy'}{' '}
+                  u/s 9(5) CGST Act — excluded from Cash Drawer &amp; direct cafe GST liability.
+                </p>
               </div>
-            </div>
+            ) : (
+              <div className="space-y-2.5">
+                <h4 className="text-sm font-bold text-[#1C1613]">Payment Mode</h4>
+                <div className="grid grid-cols-4 gap-2">
+                  {PAYMENT_MODES.map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setPaymentMethod(mode)}
+                      className={`min-h-[44px] rounded-xl text-xs font-bold border transition-colors ${
+                        paymentMethod === mode
+                          ? 'bg-[#9A4D1A] border-[#9A4D1A] text-white'
+                          : 'bg-[#FBF9F5] border-[#E2DACD] text-[#1C1613] hover:bg-[#F3EFE8]'
+                      }`}
+                    >
+                      {mode}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Split Payment Entry Controls */}
-            {paymentMethod === 'Split' && (
+            {!isAgg && paymentMethod === 'Split' && (
               <div className="rounded-xl border border-[#E7E2D8] bg-[#FAF8F4] p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-[#1C1613]">
@@ -852,7 +1002,7 @@ export function BillDetailDrawer({
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-2">
+          <div className={`grid gap-2 ${isAgg ? 'grid-cols-2' : 'grid-cols-3'}`}>
             <button
               type="button"
               onClick={() => setShowReceipt(true)}
@@ -885,15 +1035,17 @@ export function BillDetailDrawer({
               <span>{rawBtBusy ? 'Sending...' : 'RawBT'}</span>
             </button>
 
-            <a
-              href={buildWhatsAppBillUrl(previewBill, cafe.settings)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[44px] px-2 rounded-xl border border-[#15803D] bg-white hover:bg-emerald-50 text-xs font-semibold text-[#15803D] flex items-center justify-center gap-1.5"
-            >
-              <MessageCircle className="w-3.5 h-3.5" />
-              <span>WhatsApp</span>
-            </a>
+            {!isAgg && (
+              <a
+                href={buildWhatsAppBillUrl(previewBill, cafe.settings)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[44px] px-2 rounded-xl border border-[#15803D] bg-white hover:bg-emerald-50 text-xs font-semibold text-[#15803D] flex items-center justify-center gap-1.5"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>WhatsApp</span>
+              </a>
+            )}
           </div>
 
           <button
@@ -907,6 +1059,8 @@ export function BillDetailDrawer({
               <span>
                 {busy
                   ? 'Settling Bill...'
+                  : aggChannel
+                  ? `Handed to Rider & Close (${aggChannel})`
                   : `Mark as Paid (${paymentMethod}) & Archive`}
               </span>
             </span>
@@ -1053,6 +1207,53 @@ export function BillDetailDrawer({
               placeholder="Enter mandatory void reason (e.g., Wrong entry, guest cancelled)..."
               className="w-full min-h-[46px] px-3.5 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] text-sm outline-none focus:border-[#B91C1C]"
             />
+
+            {checkingVoidStock && (
+              <p className="text-xs text-[#6E6359]">Checking linked recipe stock status...</p>
+            )}
+
+            {!checkingVoidStock && voidHasDeductedRecipe && (
+              <div className="rounded-xl border border-[#E7E2D8] bg-[#FAF8F4] p-3 space-y-2">
+                <p className="text-xs font-bold text-[#1C1613]">
+                  Inventory Stock Handling (Recipe already deducted)
+                </p>
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setVoidStockAction('WASTAGE')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-left text-xs font-semibold transition-colors ${
+                      voidStockAction === 'WASTAGE'
+                        ? 'bg-[#FFF7ED] border-[#9A4D1A] text-[#9A4D1A]'
+                        : 'bg-white border-[#E2DACD] text-[#1C1613]'
+                    }`}
+                  >
+                    <span className="block font-bold">
+                      Log as Wastage (Already Prepared)
+                    </span>
+                    <span className="block text-[11px] font-normal text-[#6E6359]">
+                      Stock stays deducted and wastage is recorded in Stock History.
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVoidStockAction('RETURN_TO_STOCK')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-left text-xs font-semibold transition-colors ${
+                      voidStockAction === 'RETURN_TO_STOCK'
+                        ? 'bg-[#ECFDF5] border-[#15803D] text-[#15803D]'
+                        : 'bg-white border-[#E2DACD] text-[#1C1613]'
+                    }`}
+                  >
+                    <span className="block font-bold">
+                      Return to Stock (Cancelled Before Cooking)
+                    </span>
+                    <span className="block text-[11px] font-normal text-[#6E6359]">
+                      Adds recipe ingredients back into current stock levels.
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -1063,7 +1264,7 @@ export function BillDetailDrawer({
               </button>
               <button
                 type="submit"
-                disabled={voidReason.trim().length < 3 || busy}
+                disabled={voidReason.trim().length < 3 || busy || checkingVoidStock}
                 className="min-h-[44px] rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-40 text-white text-sm font-semibold"
               >
                 Confirm Void

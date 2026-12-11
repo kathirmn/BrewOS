@@ -43,15 +43,22 @@ service cloud.firestore {
       allow delete: if isSuperAdmin();
     }
 
+    match /cafes/default_cafe_inventory {
+      allow read, write: if isStaff();
+      allow delete: if isSuperAdmin();
+    }
+
     // =========================================================================
     // 2. Public Cafe Storefront Config (1-Read Menu, Tables, Tax, Brand Accent)
-    // Explicitly guarded against overlapping match leaks on private/counters docs.
+    // Explicitly guarded against overlapping match leaks on private/counters/inventory docs.
     // =========================================================================
     match /cafes/{cafeId} {
       allow read: if cafeId != 'default_cafe_private'
-        && cafeId != 'default_cafe_counters';
+        && cafeId != 'default_cafe_counters'
+        && cafeId != 'default_cafe_inventory';
       allow create, update: if cafeId != 'default_cafe_private'
         && cafeId != 'default_cafe_counters'
+        && cafeId != 'default_cafe_inventory'
         && isStaff();
       allow delete: if isSuperAdmin();
     }
@@ -110,6 +117,12 @@ service cloud.firestore {
     }
 
     match /auditLogs/{logId} {
+      allow read, create: if isStaff();
+      allow update: if false;
+      allow delete: if isSuperAdmin();
+    }
+
+    match /stockLogs/{logId} {
       allow read, create: if isStaff();
       allow update: if false;
       allow delete: if isSuperAdmin();

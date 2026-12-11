@@ -4,16 +4,45 @@ export type DietaryTag = 'VEG' | 'NON_VEG' | 'EGG';
 export type Station = 'BARISTA' | 'KITCHEN';
 export type MenuGroup = 'LATEST' | 'ARCHIVE';
 
-export type BillSource = 'QR' | 'ORDER_PORTAL' | 'ADMIN_POS' | 'ONLINE_TAKEAWAY';
+export type AggregatorChannel = 'ZOMATO' | 'SWIGGY';
+export type OrderChannel =
+  | 'DINE_IN'
+  | 'TAKEAWAY'
+  | 'ONLINE_TAKEAWAY'
+  | 'ZOMATO'
+  | 'SWIGGY';
+export type BillSource =
+  | 'QR'
+  | 'ORDER_PORTAL'
+  | 'ADMIN_POS'
+  | 'ONLINE_TAKEAWAY'
+  | 'ZOMATO'
+  | 'SWIGGY';
 export type BillStatus = 'OPEN' | 'PAID' | 'PENDING_APPROVAL' | 'CANCELLED';
 export type OrderType = 'DINE_IN' | 'TAKEAWAY';
 export type OnlineTakeawayApprovalMode = 'ADMIN_APPROVAL' | 'AUTO_KITCHEN';
 export type PickupTimeOption = 'ASAP (~15m)' | 'In 30 mins' | 'In 45 mins';
 export type ParcelChargeMode = 'NONE' | 'FLAT' | 'PER_ITEM';
 export type CanonicalPaymentMethod = 'UPI' | 'Cash' | 'Card' | 'Split';
-export type PaymentMethod = CanonicalPaymentMethod | 'CASH' | 'CARD' | 'SPLIT';
+export type AggregatorPaymentMethod = 'ZOMATO' | 'SWIGGY';
+export type PaymentMethod =
+  | CanonicalPaymentMethod
+  | AggregatorPaymentMethod
+  | 'CASH'
+  | 'CARD'
+  | 'SPLIT';
 export type DiscountType = 'NONE' | 'PERCENT' | 'FLAT';
 export type CustomerPaymentMode = 'PAY_AT_COUNTER' | 'PREPAID_UPI_DEMO';
+
+export interface AggregatorConfig {
+  enabled: boolean;
+  zomatoEnabled: boolean;
+  swiggyEnabled: boolean;
+  defaultMarkupPercent: number;
+  zomatoCommissionPercent: number;
+  swiggyCommissionPercent: number;
+  applyParcelCharge: boolean;
+}
 
 export interface PaymentSplits {
   cash: number;
@@ -98,6 +127,7 @@ export interface MenuItem {
   popular?: boolean;
   isFeatured?: boolean;
   taxExempt?: boolean;
+  aggregatorPrice?: number;
 }
 
 export interface CategorySchedule {
@@ -162,6 +192,7 @@ export interface CafeSettings {
   taxMode?: TaxMode;
   gstRatePercent?: number;
   brandAccentColor?: string;
+  aggregatorConfig?: AggregatorConfig;
   paymentMode: CustomerPaymentMode;
   receiptWidth: '58mm' | '80mm';
 }
@@ -211,6 +242,13 @@ export interface Bill {
   cafe_id: string;
   table_id: string;
   order_type?: OrderType;
+  channel?: OrderChannel;
+  aggregatorOrderId?: string;
+  riderOtp?: string;
+  gstPaidByAggregator?: boolean;
+  estimatedCommissionInr?: number;
+  estimatedNetPayoutInr?: number;
+  kds_kot_statuses?: Record<string, KOTStatus>;
   token_number?: string | null;
   pickup_time_label?: string;
   parcel_charge?: number;
@@ -257,6 +295,9 @@ export interface KOT {
   display_number?: string; // Humanized sequential bill number e.g. "#1001"
   table_id: string;
   order_type?: OrderType;
+  channel?: OrderChannel;
+  aggregatorOrderId?: string;
+  riderOtp?: string;
   token_number?: string | null;
   pickup_time_label?: string;
   customer_name: string;
@@ -268,6 +309,8 @@ export interface KOT {
   items: KOTItem[];
   status: KOTStatus;
   bill_paid_early: boolean;
+  inventory_deducted?: boolean;
+  skip_packaging_deduction?: boolean;
   created_at: number;
   finished_at: number | null;
 }
@@ -328,6 +371,13 @@ export interface DailySummaryDoc {
   cashTotal: number;
   upiTotal: number;
   cardTotal: number;
+  zomatoRevenue?: number;
+  zomatoOrders?: number;
+  zomatoEstPayout?: number;
+  swiggyRevenue?: number;
+  swiggyOrders?: number;
+  swiggyEstPayout?: number;
+  aggregatorCommissionEst?: number;
   voidCount: number;
   voidValue: number;
   cashExpensesTotal?: number;
@@ -372,3 +422,95 @@ export interface DbTelemetry {
   activeListeners: number;
   lastEventAt: number;
 }
+
+// ============================================================================
+// Sprint A: Lightweight Cafe Inventory, Recipes, Auto-86 & COGS
+// ============================================================================
+
+export type InventoryCategory =
+  | 'Dairy'
+  | 'Coffee & Tea'
+  | 'Produce & Pantry'
+  | 'Meat & Protein'
+  | 'Bakery & Packaged'
+  | 'Packaging'
+  | 'Other';
+
+export type InventoryBaseUnit = 'g' | 'ml' | 'pcs';
+export type InventoryDisplayUnit = 'kg' | 'g' | 'L' | 'ml' | 'pcs';
+
+export interface InventoryItem {
+  id: string;
+  name: string;
+  category: InventoryCategory;
+  baseUnit: InventoryBaseUnit;
+  displayUnit: InventoryDisplayUnit;
+  currentStock: number; // Always stored in baseUnit (g, ml, or pcs)
+  minParLevel: number; // Stored in baseUnit
+  costPerDisplayUnit: number; // ₹ per displayUnit (e.g. ₹/kg, ₹/L, ₹/pcs)
+  supplierName?: string;
+  supplierPhone?: string;
+  auto86Enabled: boolean;
+  auto86MenuItemIds: string[];
+  updatedAt: number;
+}
+
+export interface RecipeIngredientLine {
+  inventoryItemId: string;
+  qty: number;
+  unit: InventoryDisplayUnit;
+}
+
+export interface DishRecipe {
+  directStockItemId?: string;
+  directStockQty?: number; // Defaults to 1 in baseUnit (or 1 displayUnit if pcs)
+  ingredients: RecipeIngredientLine[];
+  variantOverrides?: Record<string, RecipeIngredientLine[]>;
+}
+
+export interface TakeawayPackagingLine {
+  inventoryItemId: string;
+  qty: number;
+  unit: 'pcs';
+}
+
+export interface CafeInventoryDoc {
+  items: Record<string, InventoryItem>;
+  recipes: Record<string, DishRecipe>;
+  takeawayPackagingRecipe?: TakeawayPackagingLine[];
+  updatedAt: number;
+}
+
+export type StockLogType =
+  | 'STOCK_IN'
+  | 'WASTAGE'
+  | 'AUDIT_ADJUST'
+  | 'VOID_RETURN';
+
+export type StockLogPaymentMode = 'Cash' | 'UPI' | 'Credit';
+
+export interface StockLogDoc {
+  id: string;
+  date: string; // "YYYY-MM-DD" local calendar date
+  inventoryItemId: string;
+  itemName: string;
+  type: StockLogType;
+  deltaBaseUnits: number; // Positive for STOCK_IN / VOID_RETURN / positive audit; negative for WASTAGE / negative audit
+  unitLabel: string; // Human-readable delta e.g. "+5 L", "-250 g"
+  totalCostInr?: number;
+  paymentMode?: StockLogPaymentMode;
+  linkedExpenseId?: string;
+  note: string;
+  recordedBy: 'Cashier' | 'Owner';
+  createdAt: number;
+}
+
+export interface Auto86AlertEvent {
+  id: string;
+  triggeredAt: number;
+  ingredientNames: string[];
+  disabledMenuItemIds: string[];
+  disabledMenuItemNames: string[];
+  sourceLabel: string;
+}
+

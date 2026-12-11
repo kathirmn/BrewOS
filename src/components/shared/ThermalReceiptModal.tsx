@@ -12,8 +12,11 @@ import { Bill, CafeSettings } from '../../types/brewos';
 import {
   buildThermalReceiptText,
   buildWhatsAppBillUrl,
+  formatAggregatorLabel,
   formatBillNumber,
   formatINR,
+  getOrderChannel,
+  isAggregatorChannel,
   isTakeawayOrder,
 } from '../../utils/billing';
 import {
@@ -47,8 +50,12 @@ export function ThermalReceiptModal({
     () => buildWhatsAppBillUrl(bill, settings),
     [bill, settings]
   );
+  const orderChannel = getOrderChannel(bill);
+  const aggChannel = isAggregatorChannel(orderChannel) ? orderChannel : null;
   const takeaway = isTakeawayOrder(bill);
-  const locationLabel = takeaway
+  const locationLabel = aggChannel
+    ? formatAggregatorLabel(aggChannel, bill.aggregatorOrderId, formatBillNumber(bill))
+    : takeaway
     ? `PARCEL ${bill.token_number || ''}`.trim()
     : bill.table_id;
 
@@ -298,15 +305,17 @@ export function ThermalReceiptModal({
             </div>
           )}
 
-          <a
-            href={whatsAppUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="min-h-[46px] w-full px-4 rounded-xl border border-[#15803D] text-[#15803D] hover:bg-[#15803D]/5 text-sm font-semibold flex items-center justify-center gap-2"
-          >
-            <MessageCircle className="w-4 h-4" />
-            <span>Send WhatsApp Bill</span>
-          </a>
+          {!aggChannel && (
+            <a
+              href={whatsAppUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[46px] w-full px-4 rounded-xl border border-[#15803D] text-[#15803D] hover:bg-[#15803D]/5 text-sm font-semibold flex items-center justify-center gap-2"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>Send WhatsApp Bill</span>
+            </a>
+          )}
         </div>
       </div>
     </div>

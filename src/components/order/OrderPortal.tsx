@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  Bike,
   Check,
   ChefHat,
   Clock,
@@ -26,7 +28,15 @@ import {
   toggleMenuItemStock,
   updateKotStatus,
 } from '../../services/db';
-import { Bill, CartItem, KOT, MenuItem, OrderType, Station } from '../../types/brewos';
+import {
+  Bill,
+  CartItem,
+  KOT,
+  MenuItem,
+  OrderChannel,
+  OrderType,
+  Station,
+} from '../../types/brewos';
 import {
   playOrderChime,
   unlockOrderAudio,
@@ -34,12 +44,18 @@ import {
 } from '../../utils/audioAndWakeLock';
 import {
   calculateParcelCharge,
+  formatAggregatorLabel,
   formatAgingTimer,
   formatBillNumber,
   formatINR,
   formatShortPickupBadge,
+  getOrderChannel,
+  isAggregatorChannel,
+  isAggregatorOrder,
   isOnlineTakeawayOrder,
   isTakeawayOrder,
+  resolveAggregatorConfig,
+  resolveDishChannelPrice,
   roundMoney,
   sanitizeTelHref,
 } from '../../utils/billing';
@@ -106,6 +122,8 @@ interface RecalledKotMeta {
   table_id: string;
   token_number?: string | null;
   order_type?: OrderType;
+  channel?: OrderChannel;
+  aggregatorOrderId?: string | null;
   customer_name: string;
   station: Station;
   itemCount: number;
@@ -121,6 +139,8 @@ export function OrderPortal() {
     staffAuthState,
     cafePrivateLoaded,
     syncHealth,
+    latestAuto86Alert,
+    dismissAuto86Alert,
   } = usePortalData();
 
   // Keep tablet screen awake mid-shift
@@ -211,11 +231,13 @@ export function OrderPortal() {
   const [stockSearch, setStockSearch] = useState('');
   const [stockCategory, setStockCategory] = useState('ALL');
 
-  // Assisted Table & Takeaway Ordering Drawer
+  // Assisted Table, Takeaway & Aggregator Ordering Drawer
   const [showAssistedDrawer, setShowAssistedDrawer] = useState(false);
-  const [assistOrderType, setAssistOrderType] = useState<OrderType>('DINE_IN');
+  const [assistChannel, setAssistChannel] = useState<OrderChannel>('DINE_IN');
   const [assistTableId, setAssistTableId] = useState('T1');
   const [assistWaiveParcel, setAssistWaiveParcel] = useState(false);
+  const [assistAggOrderId, setAssistAggOrderId] = useState('');
+  const [assistRiderOtp, setAssistRiderOtp] = useState('');
   const [tableOpenBills, setTableOpenBills] = useState<Bill[]>([]);
   const [loadingTableBills, setLoadingTableBills] = useState(false);
   const [targetBillId, setTargetBillId] = useState<string>('NEW');
@@ -317,14 +339,30 @@ export function OrderPortal() {
   };
 
   const handleStartPreparing = async (kot: KOT) => {
-    await updateKotStatus(kot.kot_id, 'PREPARING');
+    await updateKotStatus(kot.kot_id, 'PREPARING', {
+      bill_id: kot.bill_id,
+      station: kot.station,
+      created_at: kot.created_at,
+      status: kot.status,
+      inventory_deducted: kot.inventory_deducted,
+      order_type: kot.order_type,
+      channel: kot.channel,
+      is_addon: kot.is_addon,
+      skip_packaging_deduction: kot.skip_packaging_deduction,
+    });
   };
 
   const handleMarkFinished = async (kot: KOT) => {
     await updateKotStatus(kot.kot_id, 'FINISHED', {
+      bill_id: kot.bill_id,
       station: kot.station,
       created_at: kot.created_at,
       status: kot.status,
+      inventory_deducted: kot.inventory_deducted,
+      order_type: kot.order_type,
+      channel: kot.channel,
+      is_addon: kot.is_addon,
+      skip_packaging_deduction: kot.skip_packaging_deduction,
     });
     removePlatedItems(kot.kot_id);
     setPlatedByKot((prev) => {
@@ -338,6 +376,8 @@ export function OrderPortal() {
       table_id: kot.table_id,
       token_number: kot.token_number ?? null,
       order_type: kot.order_type,
+      channel: getOrderChannel(kot),
+      aggregatorOrderId: kot.aggregatorOrderId ?? null,
       customer_name: kot.customer_name,
       station: kot.station,
       itemCount: kot.items.reduce((s, i) => s + i.quantity, 0),
@@ -373,12 +413,27 @@ export function OrderPortal() {
     }
   };
 
-  const openAssistedDrawer = () => {
-    setAssistOrderType('DINE_IN');
+  const aggConfig = useMemo(
+    () => resolveAggregatorConfig(cafe?.settings),
+    [cafe?.settings]
+  );
+  const isAssistAgg = isAggregatorChannel(assistChannel);
+
+  const openAssistedDrawer = (initialChannel: OrderChannel = 'DINE_IN') => {
+    setAssistChannel(initialChannel);
     setAssistWaiveParcel(false);
+    setAssistAggOrderId('');
+    setAssistRiderOtp('');
+    setTargetBillId('NEW');
     setShowAssistedDrawer(true);
-    const defaultTable = cafe?.tables[0]?.id || 'T1';
-    void loadTableBills(defaultTable);
+    if (initialChannel === 'DINE_IN') {
+      const defaultTable = cafe?.tables[0]?.id || 'T1';
+      void loadTableBills(defaultTable);
+    } else if (initialChannel === 'TAKEAWAY') {
+      void loadTableBills('Takeaway');
+    } else {
+      setTableOpenBills([]);
+    }
   };
 
   const addAssistCartItem = (ci: CartItem) => {
@@ -403,19 +458,65 @@ export function OrderPortal() {
     [resolvedCategories]
   );
 
+  const switchAssistChannel = (nextChannel: OrderChannel) => {
+    setAssistChannel(nextChannel);
+    setAssistWaiveParcel(false);
+    const nowDt = new Date();
+    setAssistCart((prev) =>
+      prev.map((ci) => {
+        const pricing = getEffectiveItemPricing(ci.menuItem, categoryMap, nowDt);
+        const basePrice = resolveDishChannelPrice(
+          ci.menuItem,
+          nextChannel,
+          cafe?.settings,
+          pricing.effectivePrice
+        );
+        const modDelta = ci.modifiers.reduce((s, m) => s + m.priceDelta, 0);
+        const nextUnitPrice = roundMoney(basePrice + modDelta);
+        const nextIsAgg = isAggregatorChannel(nextChannel);
+        return {
+          ...ci,
+          unitPrice: nextUnitPrice,
+          originalUnitPrice:
+            !nextIsAgg && pricing.isDiscounted ? pricing.originalPrice : undefined,
+          promoLabel:
+            !nextIsAgg && pricing.isDiscounted ? pricing.promoLabel : undefined,
+        };
+      })
+    );
+    if (nextChannel === 'DINE_IN') {
+      const nextTable =
+        assistTableId === 'Takeaway' || !assistTableId
+          ? cafe?.tables[0]?.id || 'T1'
+          : assistTableId;
+      void loadTableBills(nextTable);
+    } else if (nextChannel === 'TAKEAWAY') {
+      void loadTableBills('Takeaway');
+    } else {
+      setTargetBillId('NEW');
+      setTableOpenBills([]);
+    }
+  };
+
   const quickAddAssist = (item: MenuItem) => {
     const pricing = getEffectiveItemPricing(item, categoryMap, new Date());
     if (item.modifierGroups.length > 0) {
       setAssistCustomItem(item);
       return;
     }
+    const channelPrice = resolveDishChannelPrice(
+      item,
+      assistChannel,
+      cafe?.settings,
+      pricing.effectivePrice
+    );
     addAssistCartItem({
-      cartKey: `${item.id}____${pricing.effectivePrice}`,
+      cartKey: `${item.id}____${channelPrice}`,
       menuItem: item,
       quantity: 1,
       modifiers: [],
-      unitPrice: pricing.effectivePrice,
-      ...(pricing.isDiscounted
+      unitPrice: channelPrice,
+      ...(!isAssistAgg && pricing.isDiscounted
         ? { originalUnitPrice: pricing.originalPrice, promoLabel: pricing.promoLabel }
         : {}),
       effectiveDietary: item.dietary,
@@ -437,23 +538,41 @@ export function OrderPortal() {
     if (assistCart.length === 0 || !cafe) return;
     setSubmittingAssist(true);
     try {
-      const isAddon = targetBillId !== 'NEW';
+      const isAddon = !isAssistAgg && targetBillId !== 'NEW';
+      const resolvedTableId = isAssistAgg
+        ? assistChannel === 'ZOMATO'
+          ? 'Zomato'
+          : 'Swiggy'
+        : assistChannel === 'TAKEAWAY'
+        ? 'Takeaway'
+        : assistTableId;
       await placeOrderAtomic({
-        tableId: assistOrderType === 'TAKEAWAY' ? 'Takeaway' : assistTableId,
+        tableId: resolvedTableId,
         customerName:
           assistName.trim() ||
-          (assistOrderType === 'TAKEAWAY' ? '' : 'Walk-in Guest'),
+          (isAssistAgg
+            ? assistChannel === 'ZOMATO'
+              ? 'Zomato Delivery'
+              : 'Swiggy Delivery'
+            : assistChannel === 'TAKEAWAY'
+            ? ''
+            : 'Walk-in Guest'),
         customerPhone: assistPhone.replace(/\D/g, ''),
-        source: 'ORDER_PORTAL',
+        source: isAssistAgg ? assistChannel : 'ORDER_PORTAL',
+        channel: assistChannel,
+        aggregatorOrderId: isAssistAgg ? assistAggOrderId.trim() || undefined : undefined,
+        riderOtp: isAssistAgg ? assistRiderOtp.trim() || undefined : undefined,
         cartItems: assistCart,
         existingBillId: isAddon ? targetBillId : null,
-        orderType: assistOrderType,
+        orderType: isAssistAgg || assistChannel === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN',
         parcelChargeWaived: assistWaiveParcel,
         cafeSettings: cafe.settings,
       });
       setAssistCart([]);
       setAssistName('');
       setAssistPhone('');
+      setAssistAggOrderId('');
+      setAssistRiderOtp('');
       setAssistWaiveParcel(false);
       setShowAssistedDrawer(false);
     } finally {
@@ -546,7 +665,7 @@ export function OrderPortal() {
   );
 
   const assistParcelCharge = useMemo(() => {
-    if (assistOrderType !== 'TAKEAWAY' || !cafe) return 0;
+    if ((assistChannel !== 'TAKEAWAY' && !isAssistAgg) || !cafe) return 0;
     const isWaived = assistSelectedExistingBill
       ? Boolean(assistSelectedExistingBill.parcel_charge_waived)
       : assistWaiveParcel;
@@ -555,15 +674,18 @@ export function OrderPortal() {
     }
     return calculateParcelCharge(
       assistCart.map((c) => ({ quantity: c.quantity })),
-      'TAKEAWAY',
+      assistChannel,
       cafe.settings,
       isWaived
     );
-  }, [assistOrderType, cafe, assistCart, assistWaiveParcel, assistSelectedExistingBill]);
+  }, [assistChannel, isAssistAgg, cafe, assistCart, assistWaiveParcel, assistSelectedExistingBill]);
 
   const assistTaxConfig = useMemo(
-    () => resolveTaxConfig(cafe?.settings),
-    [cafe?.settings]
+    () =>
+      isAssistAgg
+        ? { taxMode: 'NONE' as const, gstRatePercent: 0 }
+        : resolveTaxConfig(cafe?.settings),
+    [cafe?.settings, isAssistAgg]
   );
 
   const assistTaxSummary = useMemo(
@@ -647,6 +769,36 @@ export function OrderPortal() {
               className="min-h-[44px] px-4 rounded-xl bg-white text-[#9A3412] font-bold text-xs whitespace-nowrap shrink-0"
             >
               Tap to Enable Order Chime
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Auto-86 Stock Depletion Alert Banner */}
+      {latestAuto86Alert && (
+        <div
+          role="status"
+          className="bg-amber-950/90 border-b border-amber-500/40 text-amber-100 px-4 py-2.5"
+        >
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs sm:text-sm min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <span className="font-bold text-amber-200">
+                  Auto-86: {latestAuto86Alert.disabledMenuItemNames.join(', ')} marked Out of Stock
+                </span>
+                <span className="text-amber-300/90 ml-2">
+                  ({latestAuto86Alert.ingredientNames.join(', ')} reached 0)
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={dismissAuto86Alert}
+              aria-label="Dismiss Auto-86 alert"
+              className="min-h-[36px] min-w-[36px] rounded-lg hover:bg-amber-900/70 text-amber-200 flex items-center justify-center shrink-0"
+            >
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
@@ -740,7 +892,7 @@ export function OrderPortal() {
 
             <button
               type="button"
-              onClick={openAssistedDrawer}
+              onClick={() => openAssistedDrawer('DINE_IN')}
               className="min-h-[44px] px-4 rounded-xl bg-[#0891B2] hover:bg-[#0E7490] text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
@@ -772,7 +924,7 @@ export function OrderPortal() {
             </p>
             <button
               type="button"
-              onClick={openAssistedDrawer}
+              onClick={() => openAssistedDrawer('DINE_IN')}
               className="mt-2 min-h-[46px] px-5 rounded-xl bg-[#0891B2] hover:bg-[#0E7490] text-white text-sm font-semibold"
             >
               + Take Table Order
@@ -806,29 +958,64 @@ export function OrderPortal() {
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          {isOnlineTakeawayOrder(kot) ? (
-                            <>
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EA580C] text-white font-mono text-sm font-bold tracking-wide shadow-xs whitespace-nowrap">
-                                <Package className="w-3.5 h-3.5 shrink-0" />
-                                <span>{`ONLINE PARCEL ${kot.token_number || ''}`.trim()}</span>
-                              </span>
-                              {formatShortPickupBadge(kot.pickup_time_label) && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-200 border border-amber-500/40 font-mono text-xs font-bold whitespace-nowrap">
-                                  <Clock className="w-3 h-3 shrink-0" />
-                                  <span>{formatShortPickupBadge(kot.pickup_time_label)}</span>
+                          {(() => {
+                            const kotChannel = getOrderChannel(kot);
+                            if (isAggregatorChannel(kotChannel)) {
+                              const isZomato = kotChannel === 'ZOMATO';
+                              return (
+                                <>
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-white font-mono text-sm font-bold tracking-wide whitespace-nowrap ${
+                                      isZomato ? 'bg-[#E23744]' : 'bg-[#FC8019]'
+                                    }`}
+                                  >
+                                    <Bike className="w-3.5 h-3.5 shrink-0" />
+                                    <span>
+                                      {formatAggregatorLabel(
+                                        kotChannel,
+                                        kot.aggregatorOrderId,
+                                        formatBillNumber(kot)
+                                      )}
+                                    </span>
+                                  </span>
+                                  {kot.riderOtp && (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/10 text-white border border-white/25 font-mono text-xs font-bold tabular-nums whitespace-nowrap">
+                                      Rider OTP: {kot.riderOtp}
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            }
+                            if (isOnlineTakeawayOrder(kot)) {
+                              return (
+                                <>
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EA580C] text-white font-mono text-sm font-bold tracking-wide shadow-xs whitespace-nowrap">
+                                    <Package className="w-3.5 h-3.5 shrink-0" />
+                                    <span>{`ONLINE PARCEL ${kot.token_number || ''}`.trim()}</span>
+                                  </span>
+                                  {formatShortPickupBadge(kot.pickup_time_label) && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-200 border border-amber-500/40 font-mono text-xs font-bold whitespace-nowrap">
+                                      <Clock className="w-3 h-3 shrink-0" />
+                                      <span>{formatShortPickupBadge(kot.pickup_time_label)}</span>
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            }
+                            if (isTakeawayOrder(kot)) {
+                              return (
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#7C3AED] text-white font-mono text-sm font-bold tracking-wide shadow-xs whitespace-nowrap">
+                                  <Package className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{`PARCEL ${kot.token_number || ''}`.trim()}</span>
                                 </span>
-                              )}
-                            </>
-                          ) : isTakeawayOrder(kot) ? (
-                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#7C3AED] text-white font-mono text-sm font-bold tracking-wide shadow-xs whitespace-nowrap">
-                              <Package className="w-3.5 h-3.5 shrink-0" />
-                              <span>{`PARCEL ${kot.token_number || ''}`.trim()}</span>
-                            </span>
-                          ) : (
-                            <span className="font-display text-2xl font-bold text-white tracking-tight">
-                              {kot.table_id}
-                            </span>
-                          )}
+                              );
+                            }
+                            return (
+                              <span className="font-display text-2xl font-bold text-white tracking-tight">
+                                {kot.table_id}
+                              </span>
+                            );
+                          })()}
                           <span className="font-mono text-xs text-[#9CA3AF]">
                             {kot.kot_id}
                           </span>
@@ -900,7 +1087,19 @@ export function OrderPortal() {
                         </span>
                       )}
 
-                      {kot.source === 'ONLINE_TAKEAWAY' ? (
+                      {isAggregatorOrder(kot) ? (
+                        <span
+                          className={`text-xs font-bold px-2 py-0.5 rounded-md border ${
+                            getOrderChannel(kot) === 'ZOMATO'
+                              ? 'bg-[#E23744]/25 text-rose-200 border-[#E23744]/50'
+                              : 'bg-[#FC8019]/25 text-orange-200 border-[#FC8019]/50'
+                          }`}
+                        >
+                          {getOrderChannel(kot) === 'ZOMATO'
+                            ? 'ZOMATO DELIVERY'
+                            : 'SWIGGY DELIVERY'}
+                        </span>
+                      ) : kot.source === 'ONLINE_TAKEAWAY' ? (
                         <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-amber-500/25 text-amber-200 border border-amber-500/40">
                           ONLINE TAKEAWAY
                         </span>
@@ -1087,7 +1286,9 @@ export function OrderPortal() {
                 >
                   <div>
                     <p className="text-sm font-bold text-white">
-                      {isTakeawayOrder(item)
+                      {isAggregatorChannel(item.channel)
+                        ? formatAggregatorLabel(item.channel, item.aggregatorOrderId)
+                        : isTakeawayOrder(item)
                         ? `PARCEL ${item.token_number || ''}`.trim()
                         : item.table_id}{' '}
                       · {item.customer_name}
@@ -1227,47 +1428,63 @@ export function OrderPortal() {
               {/* Left 7 cols: Table + Bill target + Menu Picker */}
               <div className="lg:col-span-7 flex flex-col overflow-hidden border-b lg:border-b-0 lg:border-r border-[#2B3038]">
                 <div className="p-4 space-y-3 border-b border-[#2B3038] bg-[#181B20]">
-                  {/* Segmented Dine-In | Takeaway / Parcel Toggle */}
-                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#0E1013] border border-[#2B3038]">
+                  {/* Channel Selector: Dine-In | Takeaway | Zomato | Swiggy */}
+                  <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-[#0E1013] border border-[#2B3038]">
                     <button
                       type="button"
-                      onClick={() => {
-                        setAssistOrderType('DINE_IN');
-                        setAssistWaiveParcel(false);
-                        const nextTable =
-                          assistTableId === 'Takeaway'
-                            ? cafe.tables[0]?.id || 'T1'
-                            : assistTableId;
-                        void loadTableBills(nextTable);
-                      }}
-                      className={`min-h-[44px] rounded-lg text-xs font-bold transition-colors ${
-                        assistOrderType === 'DINE_IN'
+                      onClick={() => switchAssistChannel('DINE_IN')}
+                      className={`flex-1 min-w-[96px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+                        assistChannel === 'DINE_IN'
                           ? 'bg-[#0891B2] text-white'
                           : 'text-[#9CA3AF] hover:text-white'
                       }`}
                     >
-                      Dine-In Table
+                      Dine-In
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setAssistOrderType('TAKEAWAY');
-                        setAssistWaiveParcel(false);
-                        void loadTableBills('Takeaway');
-                      }}
-                      className={`min-h-[44px] rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
-                        assistOrderType === 'TAKEAWAY'
+                      onClick={() => switchAssistChannel('TAKEAWAY')}
+                      className={`flex-1 min-w-[96px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                        assistChannel === 'TAKEAWAY'
                           ? 'bg-[#7C3AED] text-white'
                           : 'text-[#9CA3AF] hover:text-white'
                       }`}
                     >
-                      <Package className="w-3.5 h-3.5" />
-                      <span>Takeaway / Parcel</span>
+                      <Package className="w-3.5 h-3.5 shrink-0" />
+                      <span>Takeaway</span>
                     </button>
+                    {aggConfig.enabled && aggConfig.zomatoEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => switchAssistChannel('ZOMATO')}
+                        className={`flex-1 min-w-[96px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                          assistChannel === 'ZOMATO'
+                            ? 'bg-[#E23744] text-white'
+                            : 'text-[#9CA3AF] hover:text-white'
+                        }`}
+                      >
+                        <Bike className="w-3.5 h-3.5 shrink-0" />
+                        <span>Zomato</span>
+                      </button>
+                    )}
+                    {aggConfig.enabled && aggConfig.swiggyEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => switchAssistChannel('SWIGGY')}
+                        className={`flex-1 min-w-[96px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                          assistChannel === 'SWIGGY'
+                            ? 'bg-[#FC8019] text-white'
+                            : 'text-[#9CA3AF] hover:text-white'
+                        }`}
+                      >
+                        <Bike className="w-3.5 h-3.5 shrink-0" />
+                        <span>Swiggy</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Table Selector (Dine-In Only) */}
-                  {assistOrderType === 'DINE_IN' && (
+                  {assistChannel === 'DINE_IN' && (
                     <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                       {cafe.tables.map((t) => (
                         <button
@@ -1286,81 +1503,118 @@ export function OrderPortal() {
                     </div>
                   )}
 
-                  {/* Bill Target (Add-On to Existing OR Start New Bill / Token) */}
-                  <div className="space-y-2">
-                    <p className="text-xs font-semibold text-[#9CA3AF]">
-                      {assistOrderType === 'TAKEAWAY'
-                        ? 'Takeaway Parcel Destination:'
-                        : `Destination Bill on ${assistTableId}:`}
-                    </p>
-                    {loadingTableBills ? (
-                      <p className="text-xs text-[#9CA3AF]">Checking open bills...</p>
-                    ) : (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setTargetBillId('NEW')}
-                          className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold border ${
-                            targetBillId === 'NEW'
-                              ? assistOrderType === 'TAKEAWAY'
-                                ? 'bg-[#7C3AED] border-[#7C3AED] text-white'
-                                : 'bg-[#EA580C] border-[#EA580C] text-white'
-                              : 'bg-[#0E1013] border-[#2B3038] text-[#D1D5DB]'
-                          }`}
-                        >
-                          {assistOrderType === 'TAKEAWAY'
-                            ? '+ New Parcel Token (Auto)'
-                            : '+ Start New Bill'}
-                        </button>
-                        {tableOpenBills.map((b) => (
+                  {/* Aggregator Metadata Inputs OR Bill Target Selector */}
+                  {isAssistAgg ? (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          maxLength={12}
+                          value={assistAggOrderId}
+                          onChange={(e) => setAssistAggOrderId(e.target.value)}
+                          placeholder={
+                            assistChannel === 'ZOMATO'
+                              ? 'Zomato Order ID (Opt · Auto ZOM-01)'
+                              : 'Swiggy Order ID (Opt · Auto SWG-01)'
+                          }
+                          className="min-h-[44px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] font-mono text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#E23744]"
+                        />
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={assistRiderOtp}
+                          onChange={(e) =>
+                            setAssistRiderOtp(e.target.value.replace(/\D/g, '').slice(0, 6))
+                          }
+                          placeholder="Rider Pickup OTP (Opt)"
+                          className="min-h-[44px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] font-mono text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#FC8019]"
+                        />
+                      </div>
+                      <input
+                        type="text"
+                        value={assistName}
+                        onChange={(e) => setAssistName(e.target.value)}
+                        placeholder="Customer Name / Delivery Note (Optional)"
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#0891B2]"
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-[#9CA3AF]">
+                        {assistChannel === 'TAKEAWAY'
+                          ? 'Takeaway Parcel Destination:'
+                          : `Destination Bill on ${assistTableId}:`}
+                      </p>
+                      {loadingTableBills ? (
+                        <p className="text-xs text-[#9CA3AF]">Checking open bills...</p>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
                           <button
-                            key={b.bill_id}
                             type="button"
-                            onClick={() => setTargetBillId(b.bill_id)}
+                            onClick={() => setTargetBillId('NEW')}
                             className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold border ${
-                              targetBillId === b.bill_id
-                                ? assistOrderType === 'TAKEAWAY'
+                              targetBillId === 'NEW'
+                                ? assistChannel === 'TAKEAWAY'
                                   ? 'bg-[#7C3AED] border-[#7C3AED] text-white'
                                   : 'bg-[#EA580C] border-[#EA580C] text-white'
                                 : 'bg-[#0E1013] border-[#2B3038] text-[#D1D5DB]'
                             }`}
                           >
-                            Add-On:{' '}
-                            {b.token_number ? `PARCEL ${b.token_number} · ` : ''}
-                            <span className="font-mono tabular-nums whitespace-nowrap">
-                              {formatBillNumber(b)}
-                            </span>{' '}
-                            · {b.customer_name} ({formatINR(b.total)})
+                            {assistChannel === 'TAKEAWAY'
+                              ? '+ New Parcel Token (Auto)'
+                              : '+ Start New Bill'}
                           </button>
-                        ))}
-                      </div>
-                    )}
+                          {tableOpenBills.map((b) => (
+                            <button
+                              key={b.bill_id}
+                              type="button"
+                              onClick={() => setTargetBillId(b.bill_id)}
+                              className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold border ${
+                                targetBillId === b.bill_id
+                                  ? assistChannel === 'TAKEAWAY'
+                                    ? 'bg-[#7C3AED] border-[#7C3AED] text-white'
+                                    : 'bg-[#EA580C] border-[#EA580C] text-white'
+                                  : 'bg-[#0E1013] border-[#2B3038] text-[#D1D5DB]'
+                              }`}
+                            >
+                              Add-On:{' '}
+                              {b.token_number ? `PARCEL ${b.token_number} · ` : ''}
+                              <span className="font-mono tabular-nums whitespace-nowrap">
+                                {formatBillNumber(b)}
+                              </span>{' '}
+                              · {b.customer_name} ({formatINR(b.total)})
+                            </button>
+                          ))}
+                        </div>
+                      )}
 
-                    {targetBillId === 'NEW' && (
-                      <div className="grid grid-cols-2 gap-2 pt-1">
-                        <input
-                          type="text"
-                          value={assistName}
-                          onChange={(e) => setAssistName(e.target.value)}
-                          placeholder={
-                            assistOrderType === 'TAKEAWAY'
-                              ? 'Guest Name (Optional · Auto Token)'
-                              : 'Guest Name (Walk-in Guest)'
-                          }
-                          className="min-h-[44px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#0891B2]"
-                        />
-                        <input
-                          type="tel"
-                          value={assistPhone}
-                          onChange={(e) =>
-                            setAssistPhone(e.target.value.replace(/\D/g, '').slice(0, 10))
-                          }
-                          placeholder="Phone (Optional)"
-                          className="min-h-[44px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] font-mono text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#0891B2]"
-                        />
-                      </div>
-                    )}
-                  </div>
+                      {targetBillId === 'NEW' && (
+                        <div className="grid grid-cols-2 gap-2 pt-1">
+                          <input
+                            type="text"
+                            value={assistName}
+                            onChange={(e) => setAssistName(e.target.value)}
+                            placeholder={
+                              assistChannel === 'TAKEAWAY'
+                                ? 'Guest Name (Optional · Auto Token)'
+                                : 'Guest Name (Walk-in Guest)'
+                            }
+                            className="min-h-[44px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#0891B2]"
+                          />
+                          <input
+                            type="tel"
+                            value={assistPhone}
+                            onChange={(e) =>
+                              setAssistPhone(e.target.value.replace(/\D/g, '').slice(0, 10))
+                            }
+                            placeholder="Phone (Optional)"
+                            className="min-h-[44px] px-3 rounded-xl bg-[#0E1013] border border-[#2B3038] font-mono text-xs text-white placeholder-[#6B7280] outline-none focus:border-[#0891B2]"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Fast Search + Touch-Scrollable Category Pill Chips */}
                   <div className="space-y-2">
@@ -1422,6 +1676,12 @@ export function OrderPortal() {
                         categoryMap,
                         nowAssist
                       );
+                      const channelPrice = resolveDishChannelPrice(
+                        item,
+                        assistChannel,
+                        cafe.settings,
+                        pricing.effectivePrice
+                      );
                       return (
                         <button
                           key={item.id}
@@ -1438,20 +1698,20 @@ export function OrderPortal() {
                           <div className="mt-2 space-y-0.5">
                             <div className="flex items-center justify-between gap-1">
                               <div className="flex items-baseline gap-1.5 font-mono text-xs tabular-nums">
-                                {pricing.isDiscounted && (
+                                {!isAssistAgg && pricing.isDiscounted && (
                                   <span className="line-through text-[#9CA3AF] text-xs">
                                     {formatINR(pricing.originalPrice)}
                                   </span>
                                 )}
                                 <span className="font-bold text-amber-400">
-                                  {formatINR(pricing.effectivePrice)}
+                                  {formatINR(channelPrice)}
                                 </span>
                               </div>
                               <span className="text-xs text-[#9CA3AF]">
                                 {item.station === 'BARISTA' ? 'Bar' : 'Kit'}
                               </span>
                             </div>
-                            {pricing.isDiscounted && (
+                            {!isAssistAgg && pricing.isDiscounted && (
                               <span className="block text-xs font-bold text-emerald-400 truncate">
                                 Happy Hour -{pricing.discountPercent}%
                               </span>
@@ -1539,14 +1799,16 @@ export function OrderPortal() {
                 </div>
 
                 <div className="p-4 border-t border-[#2B3038] space-y-2.5 bg-[#14171C]">
-                  {assistOrderType === 'TAKEAWAY' && (
+                  {(assistChannel === 'TAKEAWAY' || isAssistAgg) && (
                     <div className="rounded-xl border border-purple-500/40 bg-purple-500/10 px-3 py-2 flex items-center justify-between gap-2 text-xs">
                       <div>
                         <span className="font-semibold text-white">
                           Parcel Packaging Charge
                         </span>
                         <span className="block text-xs text-[#9CA3AF] font-mono tabular-nums">
-                          {assistSelectedExistingBill?.parcel_charge_waived || assistWaiveParcel
+                          {isAssistAgg && !aggConfig.applyParcelCharge
+                            ? 'Disabled for Aggregators'
+                            : assistSelectedExistingBill?.parcel_charge_waived || assistWaiveParcel
                             ? 'Waived (₹0)'
                             : cafe.settings.parcelChargeMode === 'NONE'
                             ? 'Disabled in Settings'
@@ -1559,8 +1821,9 @@ export function OrderPortal() {
                         <span className="font-mono font-bold text-purple-300 tabular-nums">
                           {formatINR(assistParcelCharge)}
                         </span>
-                        {targetBillId === 'NEW' &&
-                          cafe.settings.parcelChargeMode !== 'NONE' && (
+                        {(isAssistAgg || targetBillId === 'NEW') &&
+                          cafe.settings.parcelChargeMode !== 'NONE' &&
+                          (!isAssistAgg || aggConfig.applyParcelCharge) && (
                             <button
                               type="button"
                               onClick={() => setAssistWaiveParcel((w) => !w)}
@@ -1577,9 +1840,17 @@ export function OrderPortal() {
                     </div>
                   )}
 
+                  {isAssistAgg && (
+                    <p className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200">
+                      GST paid by Aggregator u/s 9(5) — ₹0 direct cafe GST
+                    </p>
+                  )}
+
                   <div className="flex justify-between text-sm font-bold text-white">
                     <span>
-                      {assistTaxConfig.taxMode === 'NONE'
+                      {isAssistAgg
+                        ? 'Gross Order Total'
+                        : assistTaxConfig.taxMode === 'NONE'
                         ? 'Est. Total'
                         : assistTaxConfig.taxMode === 'INCLUSIVE'
                         ? `Est. Total (incl. ${assistTaxConfig.gstRatePercent}% GST)`
@@ -1592,14 +1863,22 @@ export function OrderPortal() {
                     disabled={assistCart.length === 0 || submittingAssist}
                     onClick={handleSubmitAssistedOrder}
                     className={`w-full min-h-[50px] rounded-xl disabled:opacity-40 text-white font-bold text-sm transition-transform active:scale-[0.98] ${
-                      assistOrderType === 'TAKEAWAY'
+                      assistChannel === 'ZOMATO'
+                        ? 'bg-[#E23744] hover:bg-[#C81E2B]'
+                        : assistChannel === 'SWIGGY'
+                        ? 'bg-[#FC8019] hover:bg-[#E06B08]'
+                        : assistChannel === 'TAKEAWAY'
                         ? 'bg-[#7C3AED] hover:bg-[#6D28D9]'
                         : 'bg-[#0891B2] hover:bg-[#0E7490]'
                     }`}
                   >
                     {submittingAssist
                       ? 'Dispatching...'
-                      : assistOrderType === 'TAKEAWAY'
+                      : assistChannel === 'ZOMATO'
+                      ? 'Punch Zomato Order & Send KOT'
+                      : assistChannel === 'SWIGGY'
+                      ? 'Punch Swiggy Order & Send KOT'
+                      : assistChannel === 'TAKEAWAY'
                       ? targetBillId !== 'NEW'
                         ? 'Add to Parcel & Send KOT'
                         : 'Generate Parcel Token & Send KOT'
@@ -1618,11 +1897,17 @@ export function OrderPortal() {
           categoryMap,
           new Date()
         );
+        const channelBasePrice = resolveDishChannelPrice(
+          assistCustomItem,
+          assistChannel,
+          cafe.settings,
+          pricing.effectivePrice
+        );
         return (
           <ItemCustomizerSheet
             item={assistCustomItem}
-            effectiveBasePrice={pricing.effectivePrice}
-            promoLabel={pricing.promoLabel}
+            effectiveBasePrice={channelBasePrice}
+            promoLabel={isAssistAgg ? undefined : pricing.promoLabel}
             dark
             onClose={() => setAssistCustomItem(null)}
             onConfirm={addAssistCartItem}

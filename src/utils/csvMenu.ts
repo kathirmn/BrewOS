@@ -11,15 +11,16 @@ export const SAMPLE_MENU_CSV_HEADERS = [
   'TaxExempt(YES/NO)',
   'Popular(YES/NO)',
   'Description',
+  'AggregatorPrice',
 ];
 
 export const SAMPLE_MENU_CSV_CONTENT = [
   SAMPLE_MENU_CSV_HEADERS.join(','),
-  'Coffee & Espresso,Iced Spanish Latte,195,VEG,BARISTA,NO,YES,"Double espresso poured over chilled condensed milk and ice"',
-  'Coffee & Espresso,Classic Cappuccino,160,VEG,BARISTA,NO,YES,"Velvety microfoam over freshly pulled single-origin espresso"',
-  'Sandwiches & Toasts,Avocado Sourdough Toast,260,VEG,KITCHEN,NO,YES,"Smashed avocado, chili flakes, and lemon zest on toasted sourdough"',
-  'Sandwiches & Toasts,Smoked Chicken Croissant,290,NON_VEG,KITCHEN,NO,NO,"Butter croissant filled with herb-roasted chicken and mustard mayo"',
-  'Packaged Beverages,Himalayan Mineral Water (500ml),40,VEG,BARISTA,YES,NO,"Sealed MRP packaged drinking water (0% GST)"',
+  'Coffee & Espresso,Iced Spanish Latte,195,VEG,BARISTA,NO,YES,"Double espresso poured over chilled condensed milk and ice",235',
+  'Coffee & Espresso,Classic Cappuccino,160,VEG,BARISTA,NO,YES,"Velvety microfoam over freshly pulled single-origin espresso",',
+  'Sandwiches & Toasts,Avocado Sourdough Toast,260,VEG,KITCHEN,NO,YES,"Smashed avocado, chili flakes, and lemon zest on toasted sourdough",310',
+  'Sandwiches & Toasts,Smoked Chicken Croissant,290,NON_VEG,KITCHEN,NO,NO,"Butter croissant filled with herb-roasted chicken and mustard mayo",',
+  'Packaged Beverages,Himalayan Mineral Water (500ml),40,VEG,BARISTA,YES,NO,"Sealed MRP packaged drinking water (0% GST)",40',
 ].join('\r\n');
 
 export function downloadSampleMenuCsv(): void {
@@ -92,6 +93,7 @@ export interface ParsedMenuCsvRow {
   category: string;
   name: string;
   price: number;
+  aggregatorPrice?: number;
   dietary: DietaryTag;
   station: Station;
   taxExempt: boolean;
@@ -160,12 +162,26 @@ export function previewMenuCsvImport(
     };
   }
 
-  // Detect header row cleanly
+  // Detect header row cleanly & locate optional AggregatorPrice column index
   const firstRowJoined = rows[0].join(' ').toLowerCase();
   const hasHeader =
     firstRowJoined.includes('category') &&
     (firstRowJoined.includes('name') || firstRowJoined.includes('price'));
   const startIdx = hasHeader ? 1 : 0;
+
+  let aggPriceColIdx = 8;
+  if (hasHeader) {
+    const foundIdx = rows[0].findIndex((h) => {
+      const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return (
+        norm === 'aggregatorprice' ||
+        norm === 'aggprice' ||
+        norm === 'deliveryprice' ||
+        norm === 'zomatoswiggyprice'
+      );
+    });
+    aggPriceColIdx = foundIdx >= 0 ? foundIdx : 8;
+  }
 
   const existingCategorySet = new Set(
     [
@@ -193,6 +209,7 @@ export function previewMenuCsvImport(
     const taxExemptRaw = cols[5] || '';
     const popularRaw = cols[6] || '';
     const description = (cols[7] || '').trim().slice(0, 240);
+    const aggPriceRaw = (cols[aggPriceColIdx] || '').replace(/[₹,\s]/g, '').trim();
 
     if (!category) {
       warnings.push({ rowNumber, rawName: name || '(unnamed)', message: 'Missing Category.' });
@@ -251,11 +268,20 @@ export function previewMenuCsvImport(
 
     const isUpdateMatch = existingItemKeySet.has(matchKey);
 
+    let aggregatorPrice: number | undefined;
+    if (aggPriceRaw) {
+      const parsedAgg = Number(aggPriceRaw);
+      if (Number.isFinite(parsedAgg) && parsedAgg > 0 && parsedAgg <= 100000) {
+        aggregatorPrice = Math.round(parsedAgg * 100) / 100;
+      }
+    }
+
     validRows.push({
       rowNumber,
       category,
       name,
       price: Math.round(priceNum * 100) / 100,
+      ...(aggregatorPrice !== undefined ? { aggregatorPrice } : {}),
       dietary,
       station,
       taxExempt: normalizeYesNo(taxExemptRaw),
@@ -316,6 +342,9 @@ export function buildMergedMenuFromCsv(
       category: row.category,
       menuGroup: 'LATEST',
       price: row.price,
+      ...(row.aggregatorPrice !== undefined
+        ? { aggregatorPrice: row.aggregatorPrice }
+        : {}),
       dietary: row.dietary,
       station: row.station,
       description: row.description,
@@ -379,6 +408,9 @@ export function buildMergedMenuFromCsv(
       nextItems[existingIdx] = {
         ...prev,
         price: row.price,
+        ...(row.aggregatorPrice !== undefined
+          ? { aggregatorPrice: row.aggregatorPrice }
+          : {}),
         dietary: row.dietary,
         station: row.station,
         taxExempt: row.taxExempt,
@@ -393,6 +425,9 @@ export function buildMergedMenuFromCsv(
         category: row.category,
         menuGroup: 'LATEST',
         price: row.price,
+        ...(row.aggregatorPrice !== undefined
+          ? { aggregatorPrice: row.aggregatorPrice }
+          : {}),
         dietary: row.dietary,
         station: row.station,
         description: row.description,

@@ -7,6 +7,7 @@ import {
 import {
   CAFE_COUNTERS_DOC_ID,
   CAFE_DOC_ID,
+  CAFE_INVENTORY_DOC_ID,
   CAFE_PRIVATE_DOC_ID,
   getFirestoreDb,
   IS_FIREBASE_LIVE,
@@ -18,6 +19,7 @@ import {
   tenantCafeDocRef,
   tenantColRef,
   tenantCountersDocRef,
+  tenantInventoryDocRef,
   tenantPrivateDocRef,
   writeLocalStore,
 } from './db';
@@ -60,6 +62,7 @@ const OPERATIONAL_COLLECTIONS: RootCollectionName[] = [
   'customers',
   'expenses',
   'auditLogs',
+  'stockLogs',
 ];
 
 export interface SingleCafeDbStatus {
@@ -238,6 +241,13 @@ export async function exportSingleCafeDatabaseToCsv(
           store.cafePrivate as unknown as Record<string, unknown>
         );
       }
+      if (store.cafeInventory) {
+        pushRow(
+          'cafes',
+          CAFE_INVENTORY_DOC_ID,
+          store.cafeInventory as unknown as Record<string, unknown>
+        );
+      }
       pushRow('cafes', CAFE_COUNTERS_DOC_ID, {
         lastBillNumber: store.lastBillNumber ?? 1000,
         lastTakeawayToken: store.lastTakeawayToken ?? 100,
@@ -289,6 +299,11 @@ export async function exportSingleCafeDatabaseToCsv(
       for (const log of store.auditLogs) {
         pushRow('auditLogs', log.log_id, log as unknown as Record<string, unknown>);
       }
+
+      onProgress?.(totalDocuments, 'stockLogs');
+      for (const sLog of store.stockLogs || []) {
+        pushRow('stockLogs', sLog.id, sLog as unknown as Record<string, unknown>);
+      }
       onProgress?.(totalDocuments, 'Complete');
     }
 
@@ -308,6 +323,7 @@ export async function exportSingleCafeDatabaseToCsv(
     { id: CAFE_DOC_ID, ref: tenantCafeDocRef(db) },
     { id: CAFE_PRIVATE_DOC_ID, ref: tenantPrivateDocRef(db) },
     { id: CAFE_COUNTERS_DOC_ID, ref: tenantCountersDocRef(db) },
+    { id: CAFE_INVENTORY_DOC_ID, ref: tenantInventoryDocRef(db) },
   ];
 
   for (const item of coreDocRefs) {
@@ -382,7 +398,8 @@ export async function wipeSingleCafeDatabaseAtomic(
       Object.keys(store.dailySummaries).length +
       Object.keys(store.customers).length +
       (store.expenses?.length || 0) +
-      store.auditLogs.length;
+      store.auditLogs.length +
+      (store.stockLogs?.length || 0);
 
     if (scope === 'TRANSACTIONS_ONLY') {
       onProgress?.(0, txDocCount, 'Clearing transaction history...');
@@ -395,6 +412,7 @@ export async function wipeSingleCafeDatabaseAtomic(
         customers: {},
         expenses: [],
         auditLogs: [],
+        stockLogs: [],
         lastBillNumber: 1000,
         lastTakeawayToken: 100,
         takeawayTokenDate: '',
@@ -405,7 +423,7 @@ export async function wipeSingleCafeDatabaseAtomic(
       return { deletedDocuments: txDocCount, scope };
     }
 
-    const totalCount = txDocCount + 3; // + default_cafe, default_cafe_private, default_cafe_counters
+    const totalCount = txDocCount + 4; // + default_cafe, default_cafe_private, default_cafe_counters, default_cafe_inventory
     onProgress?.(0, totalCount, 'Wiping local database...');
     markLocalStoreWiped();
     onProgress?.(totalCount, totalCount, 'Complete');
@@ -424,13 +442,14 @@ export async function wipeSingleCafeDatabaseAtomic(
     });
   }
 
-  // 2. For COMPLETE wipe, also collect core cafe documents
+  // 2. For COMPLETE wipe, also collect core cafe documents (including inventory)
   if (scope === 'COMPLETE') {
     onProgress?.(0, refsToDelete.length, 'Scanning cafe configuration...');
     const coreRefs = [
       tenantCafeDocRef(db),
       tenantPrivateDocRef(db),
       tenantCountersDocRef(db),
+      tenantInventoryDocRef(db),
     ];
     for (const ref of coreRefs) {
       const snap = await getDoc(ref);

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Bike,
   Edit3,
   Plus,
   Printer,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AggregatorChannel,
   Bill,
   CafeDoc,
   CanonicalPaymentMethod,
@@ -26,13 +28,21 @@ import {
 } from '../../services/db';
 import { CATEGORY_IMAGE_MAP, MENU_IMAGES } from '../../data/seedMenu';
 import {
+  formatAggregatorLabel,
   formatBillNumber,
   formatINR,
+  formatPaymentLabel,
   formatPrimaryInvoiceNumber,
   formatSplitBreakdown,
+  getOrderChannel,
+  isAggregatorChannel,
   isTakeawayOrder,
   normalizePaymentMethod,
+  resolveAggregatorConfig,
+  resolveDishChannelPrice,
 } from '../../utils/billing';
+import { usePortalData } from '../../context/PortalDataProvider';
+import { computeDishCogs } from '../../utils/inventoryMath';
 import { getResolvedCategories } from '../../utils/menuSchedule';
 import { DietaryMark, DishThumbnail } from '../shared/DietaryMark';
 import { ThermalReceiptModal } from '../shared/ThermalReceiptModal';
@@ -52,7 +62,12 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
   const [loading, setLoading] = useState(false);
 
   const [search, setSearch] = useState('');
-  const [paymentFilter, setPaymentFilter] = useState<'ALL' | CanonicalPaymentMethod>('ALL');
+  const [channelFilter, setChannelFilter] = useState<
+    'ALL' | 'DINE_IN' | 'TAKEAWAY' | 'ZOMATO' | 'SWIGGY'
+  >('ALL');
+  const [paymentFilter, setPaymentFilter] = useState<
+    'ALL' | CanonicalPaymentMethod | AggregatorChannel
+  >('ALL');
   const [dateFilter, setDateFilter] = useState<'ALL' | 'TODAY' | '7D'>('ALL');
   const [reprintBill, setReprintBill] = useState<Bill | null>(null);
 
@@ -81,8 +96,26 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
     startOfToday.setHours(0, 0, 0, 0);
 
     return bills.filter((b) => {
+      const ch = getOrderChannel(b);
+      if (channelFilter === 'DINE_IN' && ch !== 'DINE_IN') return false;
+      if (
+        channelFilter === 'TAKEAWAY' &&
+        ch !== 'TAKEAWAY' &&
+        ch !== 'ONLINE_TAKEAWAY'
+      ) {
+        return false;
+      }
+      if (channelFilter === 'ZOMATO' && ch !== 'ZOMATO') return false;
+      if (channelFilter === 'SWIGGY' && ch !== 'SWIGGY') return false;
+
       const normalizedMode = normalizePaymentMethod(b.payment_method);
-      if (paymentFilter !== 'ALL' && normalizedMode !== paymentFilter) return false;
+      if (paymentFilter !== 'ALL') {
+        if (paymentFilter === 'ZOMATO' || paymentFilter === 'SWIGGY') {
+          if (ch !== paymentFilter && b.payment_method !== paymentFilter) return false;
+        } else if (normalizedMode !== paymentFilter) {
+          return false;
+        }
+      }
       const ts = b.paid_at || b.created_at;
       if (dateFilter === 'TODAY' && ts < startOfToday.getTime()) return false;
       if (dateFilter === '7D' && ts < now - 7 * 86400 * 1000) return false;
@@ -93,13 +126,14 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
           b.bill_id.toLowerCase().includes(q) ||
           formatBillNumber(b).toLowerCase().includes(q) ||
           (b.invoice_number || '').toLowerCase().includes(q) ||
+          (b.aggregatorOrderId || '').toLowerCase().includes(q) ||
           b.table_id.toLowerCase().includes(q) ||
           (b.token_number || '').toLowerCase().includes(q)
         );
       }
       return true;
     });
-  }, [bills, search, paymentFilter, dateFilter]);
+  }, [bills, search, channelFilter, paymentFilter, dateFilter]);
 
   return (
     <div className="space-y-4">
@@ -134,6 +168,22 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
           />
         </div>
         <select
+          value={channelFilter}
+          onChange={(e) =>
+            setChannelFilter(
+              e.target.value as 'ALL' | 'DINE_IN' | 'TAKEAWAY' | 'ZOMATO' | 'SWIGGY'
+            )
+          }
+          aria-label="Filter archive by channel"
+          className="min-h-[44px] px-3 rounded-xl bg-[#FBF9F5] border border-[#E2DACD] text-xs"
+        >
+          <option value="ALL">All Channels</option>
+          <option value="DINE_IN">Dine-In</option>
+          <option value="TAKEAWAY">Takeaway</option>
+          <option value="ZOMATO">Zomato</option>
+          <option value="SWIGGY">Swiggy</option>
+        </select>
+        <select
           value={dateFilter}
           onChange={(e) => setDateFilter(e.target.value as 'ALL' | 'TODAY' | '7D')}
           aria-label="Filter archive by date"
@@ -146,7 +196,9 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
         <select
           value={paymentFilter}
           onChange={(e) =>
-            setPaymentFilter(e.target.value as 'ALL' | CanonicalPaymentMethod)
+            setPaymentFilter(
+              e.target.value as 'ALL' | CanonicalPaymentMethod | AggregatorChannel
+            )
           }
           aria-label="Filter archive by payment method"
           className="min-h-[44px] px-3 rounded-xl bg-[#FBF9F5] border border-[#E2DACD] text-xs"
@@ -156,6 +208,8 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
           <option value="Cash">Cash</option>
           <option value="Card">Card</option>
           <option value="Split">Split</option>
+          <option value="ZOMATO">Zomato (Prepaid)</option>
+          <option value="SWIGGY">Swiggy (Prepaid)</option>
         </select>
       </div>
 
@@ -192,15 +246,39 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
                           {formatBillNumber(b)}
                         </span>
                       )}
-                      {isTakeawayOrder(b) ? (
-                        <span className="mt-1 block w-fit px-2 py-0.5 rounded-md bg-[#6D28D9] text-white font-mono text-xs font-bold whitespace-nowrap">
-                          {`PARCEL ${b.token_number || ''}`.trim()}
-                        </span>
-                      ) : (
-                        <span className="block text-xs text-[#6E6359]">
-                          {b.table_id}
-                        </span>
-                      )}
+                      {(() => {
+                        const ch = getOrderChannel(b);
+                        if (isAggregatorChannel(ch)) {
+                          return (
+                            <span
+                              className={`mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-white font-mono text-xs font-bold whitespace-nowrap ${
+                                ch === 'ZOMATO' ? 'bg-[#E23744]' : 'bg-[#FC8019]'
+                              }`}
+                            >
+                              <Bike className="w-3 h-3 shrink-0" />
+                              <span>
+                                {formatAggregatorLabel(
+                                  ch,
+                                  b.aggregatorOrderId,
+                                  formatBillNumber(b)
+                                )}
+                              </span>
+                            </span>
+                          );
+                        }
+                        if (isTakeawayOrder(b)) {
+                          return (
+                            <span className="mt-1 block w-fit px-2 py-0.5 rounded-md bg-[#6D28D9] text-white font-mono text-xs font-bold whitespace-nowrap">
+                              {`PARCEL ${b.token_number || ''}`.trim()}
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="block text-xs text-[#6E6359]">
+                            {b.table_id}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-4">
                       <span className="font-medium text-[#1C1613]">{b.customer_name}</span>
@@ -220,6 +298,27 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
                     </td>
                     <td className="py-3 px-4 text-xs font-semibold text-[#1C1613]">
                       {(() => {
+                        const ch = getOrderChannel(b);
+                        if (isAggregatorChannel(ch)) {
+                          return (
+                            <div>
+                              <span
+                                className={
+                                  ch === 'ZOMATO'
+                                    ? 'text-[#E23744] font-bold'
+                                    : 'text-[#D96506] font-bold'
+                                }
+                              >
+                                {formatPaymentLabel(b)}
+                              </span>
+                              {typeof b.estimatedNetPayoutInr === 'number' && (
+                                <span className="block text-[11px] font-normal text-[#6E6359] font-mono tabular-nums mt-0.5">
+                                  Net {formatINR(b.estimatedNetPayoutInr)} · Sec 9(5)
+                                </span>
+                              )}
+                            </div>
+                          );
+                        }
                         const mode = normalizePaymentMethod(b.payment_method);
                         const splitSub =
                           mode === 'Split'
@@ -292,6 +391,7 @@ export function BillArchiveTab({ cafe }: { cafe: CafeDoc }) {
 // 2. MENU & PRICING MANAGER TAB (Writes cleanly to single cafes/default_cafe doc)
 // ============================================================================
 export function MenuManagerTab({ cafe }: { cafe: CafeDoc }) {
+  const { cafeInventory } = usePortalData();
   const [menuSubTab, setMenuSubTab] = useState<'ITEMS' | 'CATEGORIES'>('ITEMS');
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('ALL');
@@ -354,14 +454,30 @@ export function MenuManagerTab({ cafe }: { cafe: CafeDoc }) {
     });
   };
 
+  const aggConfig = useMemo(
+    () => resolveAggregatorConfig(cafe.settings),
+    [cafe.settings]
+  );
+
   const handleSaveItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingItem || !editingItem.name.trim()) return;
     setSaving(true);
     try {
+      const cleanedItem: MenuItem = { ...editingItem };
+      if (
+        cleanedItem.aggregatorPrice === undefined ||
+        cleanedItem.aggregatorPrice === null ||
+        !Number.isFinite(cleanedItem.aggregatorPrice) ||
+        cleanedItem.aggregatorPrice <= 0
+      ) {
+        delete cleanedItem.aggregatorPrice;
+      } else {
+        cleanedItem.aggregatorPrice = Math.round(cleanedItem.aggregatorPrice * 100) / 100;
+      }
       const nextItems = isNew
-        ? [editingItem, ...cafe.menuItems]
-        : cafe.menuItems.map((m) => (m.id === editingItem.id ? editingItem : m));
+        ? [cleanedItem, ...cafe.menuItems]
+        : cafe.menuItems.map((m) => (m.id === cleanedItem.id ? cleanedItem : m));
       await updateCafeDoc({ menuItems: nextItems });
       setEditingItem(null);
     } finally {
@@ -495,7 +611,14 @@ export function MenuManagerTab({ cafe }: { cafe: CafeDoc }) {
           </div>
 
           <div className="bg-white rounded-2xl border border-[#E7E2D8] divide-y divide-[#F0EBE2]">
-            {filtered.map((item) => (
+            {filtered.map((item) => {
+              const cogs = computeDishCogs(item, cafeInventory);
+              const aggEffectivePrice = aggConfig.enabled
+                ? resolveDishChannelPrice(item, 'ZOMATO', cafe.settings)
+                : item.price;
+              const showAggBadge =
+                aggConfig.enabled && aggEffectivePrice !== item.price;
+              return (
               <div
                 key={item.id}
                 className="p-3.5 flex items-center justify-between gap-3 hover:bg-[#FAF8F4]"
@@ -508,11 +631,29 @@ export function MenuManagerTab({ cafe }: { cafe: CafeDoc }) {
                     className="w-14 h-12"
                   />
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <DietaryMark dietary={item.dietary} />
                       <p className="text-sm font-semibold text-[#1C1613] truncate">
                         {item.name}
                       </p>
+                      {showAggBadge && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-md font-mono text-[11px] font-semibold tabular-nums bg-[#FFF5F5] border border-[#FECACA] text-[#B91C1C]">
+                          Agg {formatINR(aggEffectivePrice)}
+                        </span>
+                      )}
+                      {cogs.hasRecipe && (
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded-md font-mono text-[11px] font-semibold tabular-nums border ${
+                            cogs.marginPercent < 55
+                              ? 'bg-rose-50 border-rose-200 text-[#B91C1C]'
+                              : cogs.marginPercent < 65
+                              ? 'bg-amber-50 border-amber-200 text-[#92400E]'
+                              : 'bg-emerald-50 border-emerald-200 text-[#15803D]'
+                          }`}
+                        >
+                          Cost {formatINR(Math.round(cogs.costInr))} · {Math.round(cogs.marginPercent)}% margin
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-[#6E6359] truncate mt-0.5">
                       {item.category} · {item.station} ·{' '}
@@ -574,7 +715,8 @@ export function MenuManagerTab({ cafe }: { cafe: CafeDoc }) {
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </>
       )}
@@ -667,6 +809,38 @@ export function MenuManagerTab({ cafe }: { cafe: CafeDoc }) {
                   />
                 </div>
               </div>
+
+              {aggConfig.enabled && (
+                <div>
+                  <label className="block text-xs font-semibold text-[#6E6359] mb-1">
+                    Aggregator Price ₹ (Optional — auto-uses {aggConfig.defaultMarkupPercent}% markup if blank)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    placeholder={`Auto: ${formatINR(
+                      Math.round(
+                        (Number(editingItem.price) || 0) *
+                          (1 + aggConfig.defaultMarkupPercent / 100)
+                      )
+                    )}`}
+                    value={
+                      editingItem.aggregatorPrice !== undefined
+                        ? editingItem.aggregatorPrice
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      setEditingItem({
+                        ...editingItem,
+                        aggregatorPrice: raw === '' ? undefined : Math.max(0, Number(raw) || 0),
+                      });
+                    }}
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono tabular-nums"
+                  />
+                </div>
+              )}
 
               <div className="grid grid-cols-3 gap-2.5">
                 <div>

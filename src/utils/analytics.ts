@@ -6,9 +6,12 @@ import {
   KOT,
 } from '../types/brewos';
 import {
+  computeAggregatorPayout,
   formatPrimaryInvoiceNumber,
   getLocalDateKey,
   getNormalizedBillSplits,
+  getOrderChannel,
+  isAggregatorChannel,
   isOnlineTakeawayOrder,
   isTakeawayOrder,
   roundMoney,
@@ -107,6 +110,13 @@ export function createEmptyDailySummary(dateKey: string): DailySummaryDoc {
     cashTotal: 0,
     upiTotal: 0,
     cardTotal: 0,
+    zomatoRevenue: 0,
+    zomatoOrders: 0,
+    zomatoEstPayout: 0,
+    swiggyRevenue: 0,
+    swiggyOrders: 0,
+    swiggyEstPayout: 0,
+    aggregatorCommissionEst: 0,
     voidCount: 0,
     voidValue: 0,
     cashExpensesTotal: 0,
@@ -169,15 +179,45 @@ export function applyBillToDailySummary(
 ): void {
   if (bill.status !== 'PAID') return;
   const ts = bill.paid_at || bill.created_at || Date.now();
-  const takeaway = isTakeawayOrder(bill);
-  const onlineTakeaway = isOnlineTakeawayOrder(bill);
+  const channel = getOrderChannel(bill);
+  const isAgg = isAggregatorChannel(channel);
+  const takeaway = !isAgg && isTakeawayOrder(bill);
+  const onlineTakeaway = !isAgg && isOnlineTakeawayOrder(bill);
   const splits = getNormalizedBillSplits(bill);
   const parcel = roundMoney(bill.parcel_charge || 0);
   const discount = roundMoney(bill.discount_amount || 0);
-  const taxable = getBillTaxableValue(bill);
+  const taxable = isAgg ? 0 : getBillTaxableValue(bill);
+  const cgst = isAgg ? 0 : roundMoney(bill.cgst_amount || 0);
+  const sgst = isAgg ? 0 : roundMoney(bill.sgst_amount || 0);
+  const gross = roundMoney(bill.total || 0);
 
   summary.paidBillsCount += 1;
-  if (takeaway) {
+  if (isAgg) {
+    const payout =
+      bill.estimatedNetPayoutInr !== undefined &&
+      bill.estimatedCommissionInr !== undefined
+        ? {
+            estimatedCommissionInr: roundMoney(bill.estimatedCommissionInr),
+            estimatedNetPayoutInr: roundMoney(bill.estimatedNetPayoutInr),
+          }
+        : computeAggregatorPayout(gross, channel);
+    if (channel === 'ZOMATO') {
+      summary.zomatoOrders = (summary.zomatoOrders || 0) + 1;
+      summary.zomatoRevenue = roundMoney((summary.zomatoRevenue || 0) + gross);
+      summary.zomatoEstPayout = roundMoney(
+        (summary.zomatoEstPayout || 0) + payout.estimatedNetPayoutInr
+      );
+    } else {
+      summary.swiggyOrders = (summary.swiggyOrders || 0) + 1;
+      summary.swiggyRevenue = roundMoney((summary.swiggyRevenue || 0) + gross);
+      summary.swiggyEstPayout = roundMoney(
+        (summary.swiggyEstPayout || 0) + payout.estimatedNetPayoutInr
+      );
+    }
+    summary.aggregatorCommissionEst = roundMoney(
+      (summary.aggregatorCommissionEst || 0) + payout.estimatedCommissionInr
+    );
+  } else if (takeaway) {
     summary.takeawayCount += 1;
     if (onlineTakeaway) {
       summary.onlineTakeawayCount = (summary.onlineTakeawayCount || 0) + 1;
@@ -186,10 +226,10 @@ export function applyBillToDailySummary(
     summary.dineInCount += 1;
   }
 
-  summary.grossRevenue = roundMoney(summary.grossRevenue + (bill.total || 0));
+  summary.grossRevenue = roundMoney(summary.grossRevenue + gross);
   summary.taxableSubtotal = roundMoney(summary.taxableSubtotal + taxable);
-  summary.cgstTotal = roundMoney(summary.cgstTotal + (bill.cgst_amount || 0));
-  summary.sgstTotal = roundMoney(summary.sgstTotal + (bill.sgst_amount || 0));
+  summary.cgstTotal = roundMoney(summary.cgstTotal + cgst);
+  summary.sgstTotal = roundMoney(summary.sgstTotal + sgst);
   summary.parcelTotal = roundMoney(summary.parcelTotal + parcel);
   summary.discountTotal = roundMoney(summary.discountTotal + discount);
 
@@ -350,6 +390,18 @@ export interface AggregatedAnalytics {
   cashPct: number;
   upiPct: number;
   cardPct: number;
+  zomatoRevenue: number;
+  zomatoOrders: number;
+  zomatoEstPayout: number;
+  swiggyRevenue: number;
+  swiggyOrders: number;
+  swiggyEstPayout: number;
+  aggregatorCommissionEst: number;
+  totalAggregatorRevenue: number;
+  totalAggregatorOrders: number;
+  totalAggregatorNetPayout: number;
+  directRevenue: number;
+  directOrders: number;
   voidCount: number;
   voidValue: number;
   cashExpensesTotal: number;
@@ -401,6 +453,13 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
   let cashTotal = 0;
   let upiTotal = 0;
   let cardTotal = 0;
+  let zomatoRevenue = 0;
+  let zomatoOrders = 0;
+  let zomatoEstPayout = 0;
+  let swiggyRevenue = 0;
+  let swiggyOrders = 0;
+  let swiggyEstPayout = 0;
+  let aggregatorCommissionEst = 0;
   let voidCount = 0;
   let voidValue = 0;
   let cashExpensesTotal = 0;
@@ -441,6 +500,13 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
     cashTotal += Number(s.cashTotal) || 0;
     upiTotal += Number(s.upiTotal) || 0;
     cardTotal += Number(s.cardTotal) || 0;
+    zomatoRevenue += Number(s.zomatoRevenue) || 0;
+    zomatoOrders += Number(s.zomatoOrders) || 0;
+    zomatoEstPayout += Number(s.zomatoEstPayout) || 0;
+    swiggyRevenue += Number(s.swiggyRevenue) || 0;
+    swiggyOrders += Number(s.swiggyOrders) || 0;
+    swiggyEstPayout += Number(s.swiggyEstPayout) || 0;
+    aggregatorCommissionEst += Number(s.aggregatorCommissionEst) || 0;
     voidCount += Number(s.voidCount) || 0;
     voidValue += Number(s.voidValue) || 0;
     cashExpensesTotal += Number(s.cashExpensesTotal) || 0;
@@ -523,6 +589,16 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
   cashTotal = roundMoney(cashTotal);
   upiTotal = roundMoney(upiTotal);
   cardTotal = roundMoney(cardTotal);
+  zomatoRevenue = roundMoney(zomatoRevenue);
+  zomatoEstPayout = roundMoney(zomatoEstPayout);
+  swiggyRevenue = roundMoney(swiggyRevenue);
+  swiggyEstPayout = roundMoney(swiggyEstPayout);
+  aggregatorCommissionEst = roundMoney(aggregatorCommissionEst);
+  const totalAggregatorRevenue = roundMoney(zomatoRevenue + swiggyRevenue);
+  const totalAggregatorOrders = zomatoOrders + swiggyOrders;
+  const totalAggregatorNetPayout = roundMoney(zomatoEstPayout + swiggyEstPayout);
+  const directRevenue = Math.max(0, roundMoney(grossRevenue - totalAggregatorRevenue));
+  const directOrders = dineInCount + takeawayCount;
   voidValue = roundMoney(voidValue);
 
   const avgOrderValue =
@@ -659,6 +735,18 @@ export function aggregateDailySummaries(summaries: DailySummaryDoc[]): Aggregate
     cashPct,
     upiPct,
     cardPct,
+    zomatoRevenue,
+    zomatoOrders,
+    zomatoEstPayout,
+    swiggyRevenue,
+    swiggyOrders,
+    swiggyEstPayout,
+    aggregatorCommissionEst,
+    totalAggregatorRevenue,
+    totalAggregatorOrders,
+    totalAggregatorNetPayout,
+    directRevenue,
+    directOrders,
     voidCount,
     voidValue,
     cashExpensesTotal: roundMoney(cashExpensesTotal),
@@ -745,38 +833,63 @@ export function buildGstCsvContent(bills: Bill[]): string {
   const headers = [
     'Date',
     'Bill / Invoice #',
+    'Channel',
+    'AggregatorOrderID',
     'Order Type',
-    'Taxable Value',
-    'CGST',
-    'SGST',
+    'GST_Liability_Type',
+    'Direct_Taxable_INR',
+    'Payable_CGST_INR',
+    'Payable_SGST_INR',
+    'ECO_Sec9_5_Sales_INR',
     'Parcel Charge',
     'Discount',
     'Grand Total',
     'Cash',
     'UPI',
     'Card',
+    'Est_Aggregator_Commission_INR',
+    'Est_Net_Payout_INR',
   ];
 
   const sorted = [...bills]
     .filter((b) => b.status === 'PAID')
     .sort((a, b) => (a.paid_at || a.created_at) - (b.paid_at || b.created_at));
 
-  let sumTaxable = 0;
+  let sumDirectTaxable = 0;
   let sumCgst = 0;
   let sumSgst = 0;
+  let sumEcoSales = 0;
   let sumParcel = 0;
   let sumDiscount = 0;
   let sumGrand = 0;
   let sumCash = 0;
   let sumUpi = 0;
   let sumCard = 0;
+  let sumAggComm = 0;
+  let sumAggPayout = 0;
 
   const rows: string[] = [headers.map(escapeCsvCell).join(',')];
 
   for (const bill of sorted) {
     const ts = bill.paid_at || bill.created_at;
     const dateStr = getLocalDateKey(ts);
-    const orderTypeLabel = isTakeawayOrder(bill)
+    const channel = getOrderChannel(bill);
+    const isAgg = isAggregatorChannel(channel);
+
+    const channelLabel =
+      channel === 'ZOMATO'
+        ? 'Zomato'
+        : channel === 'SWIGGY'
+        ? 'Swiggy'
+        : channel === 'ONLINE_TAKEAWAY'
+        ? 'Online Takeaway'
+        : channel === 'TAKEAWAY'
+        ? 'Takeaway'
+        : 'Dine-In';
+
+    const orderTypeLabel = isAgg
+      ? `${channelLabel}${bill.aggregatorOrderId ? ` #${bill.aggregatorOrderId}` : ''}`
+      : isTakeawayOrder(bill)
       ? bill.token_number
         ? `Takeaway (${bill.token_number})`
         : 'Takeaway'
@@ -784,36 +897,63 @@ export function buildGstCsvContent(bills: Bill[]): string {
 
     const parcel = roundMoney(bill.parcel_charge || 0);
     const discount = roundMoney(bill.discount_amount || 0);
-    const taxable = getBillTaxableValue(bill);
-    const cgst = roundMoney(bill.cgst_amount || 0);
-    const sgst = roundMoney(bill.sgst_amount || 0);
     const total = roundMoney(bill.total || 0);
+
+    const directTaxable = isAgg ? 0 : getBillTaxableValue(bill);
+    const cgst = isAgg ? 0 : roundMoney(bill.cgst_amount || 0);
+    const sgst = isAgg ? 0 : roundMoney(bill.sgst_amount || 0);
+    const ecoSec95Sales = isAgg ? total : 0;
     const splits = getNormalizedBillSplits(bill);
 
-    sumTaxable = roundMoney(sumTaxable + taxable);
+    let estComm = 0;
+    let estPayout = 0;
+    if (isAgg) {
+      if (
+        bill.estimatedCommissionInr !== undefined &&
+        bill.estimatedNetPayoutInr !== undefined
+      ) {
+        estComm = roundMoney(bill.estimatedCommissionInr);
+        estPayout = roundMoney(bill.estimatedNetPayoutInr);
+      } else {
+        const computed = computeAggregatorPayout(total, channel);
+        estComm = computed.estimatedCommissionInr;
+        estPayout = computed.estimatedNetPayoutInr;
+      }
+    }
+
+    sumDirectTaxable = roundMoney(sumDirectTaxable + directTaxable);
     sumCgst = roundMoney(sumCgst + cgst);
     sumSgst = roundMoney(sumSgst + sgst);
+    sumEcoSales = roundMoney(sumEcoSales + ecoSec95Sales);
     sumParcel = roundMoney(sumParcel + parcel);
     sumDiscount = roundMoney(sumDiscount + discount);
     sumGrand = roundMoney(sumGrand + total);
     sumCash = roundMoney(sumCash + splits.cash);
     sumUpi = roundMoney(sumUpi + splits.upi);
     sumCard = roundMoney(sumCard + splits.card);
+    sumAggComm = roundMoney(sumAggComm + estComm);
+    sumAggPayout = roundMoney(sumAggPayout + estPayout);
 
     rows.push(
       [
         dateStr,
         formatPrimaryInvoiceNumber(bill),
+        channelLabel,
+        bill.aggregatorOrderId || '',
         orderTypeLabel,
-        taxable.toFixed(2),
+        isAgg ? 'ECO Sec 9(5)' : 'Direct Cafe',
+        directTaxable.toFixed(2),
         cgst.toFixed(2),
         sgst.toFixed(2),
+        ecoSec95Sales.toFixed(2),
         parcel.toFixed(2),
         discount.toFixed(2),
         total.toFixed(2),
         splits.cash.toFixed(2),
         splits.upi.toFixed(2),
         splits.card.toFixed(2),
+        estComm.toFixed(2),
+        estPayout.toFixed(2),
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -826,15 +966,21 @@ export function buildGstCsvContent(bills: Bill[]): string {
       'MONTHLY TOTALS',
       `${sorted.length} bills`,
       '',
-      sumTaxable.toFixed(2),
+      '',
+      '',
+      'Direct vs ECO Split',
+      sumDirectTaxable.toFixed(2),
       sumCgst.toFixed(2),
       sumSgst.toFixed(2),
+      sumEcoSales.toFixed(2),
       sumParcel.toFixed(2),
       sumDiscount.toFixed(2),
       sumGrand.toFixed(2),
       sumCash.toFixed(2),
       sumUpi.toFixed(2),
       sumCard.toFixed(2),
+      sumAggComm.toFixed(2),
+      sumAggPayout.toFixed(2),
     ]
       .map(escapeCsvCell)
       .join(',')

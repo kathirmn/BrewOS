@@ -1,7 +1,9 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Auto86AlertEvent,
   Bill,
   CafeDoc,
+  CafeInventoryDoc,
   CafePrivateDoc,
   DbTelemetry,
   KOT,
@@ -18,8 +20,10 @@ import {
 import {
   getTelemetrySnapshot,
   migrateLegacyPrivateConfigIfNeeded,
+  subscribeAuto86Alerts,
   subscribeBillById,
   subscribeCafeDoc,
+  subscribeCafeInventoryDoc,
   subscribeCafePrivateDoc,
   subscribeKotsByBillId,
   subscribeOpenBills,
@@ -34,6 +38,10 @@ interface PortalDataContextValue {
   cafeMissing: boolean;
   cafePrivate: CafePrivateDoc | null;
   cafePrivateLoaded: boolean;
+  cafeInventory: CafeInventoryDoc | null;
+  cafeInventoryLoaded: boolean;
+  latestAuto86Alert: Auto86AlertEvent | null;
+  dismissAuto86Alert: () => void;
   staffAuthState: StaffAuthSnapshot;
   guestUid: string | null;
   guestAuthReady: boolean;
@@ -75,6 +83,9 @@ export function PortalDataProvider({
   const [cafeMissing, setCafeMissing] = useState<boolean>(false);
   const [cafePrivate, setCafePrivate] = useState<CafePrivateDoc | null>(null);
   const [cafePrivateLoaded, setCafePrivateLoaded] = useState<boolean>(false);
+  const [cafeInventory, setCafeInventory] = useState<CafeInventoryDoc | null>(null);
+  const [cafeInventoryLoaded, setCafeInventoryLoaded] = useState<boolean>(false);
+  const [latestAuto86Alert, setLatestAuto86Alert] = useState<Auto86AlertEvent | null>(null);
   const [staffAuthState, setStaffAuthState] = useState<StaffAuthSnapshot>(() => ({
     ready: !IS_FIREBASE_LIVE,
     isLive: IS_FIREBASE_LIVE,
@@ -217,13 +228,26 @@ export function PortalDataProvider({
     if (!canReadPrivate) {
       setCafePrivate(null);
       setCafePrivateLoaded(false);
+      setCafeInventory(null);
+      setCafeInventoryLoaded(false);
       return;
     }
     const unsubPriv = subscribeCafePrivateDoc((priv) => {
       setCafePrivate(priv);
       setCafePrivateLoaded(true);
     });
-    return () => unsubPriv();
+    const unsubInv = subscribeCafeInventoryDoc((inv) => {
+      setCafeInventory(inv);
+      setCafeInventoryLoaded(true);
+    });
+    const unsubAuto86 = subscribeAuto86Alerts((ev) => {
+      setLatestAuto86Alert(ev);
+    });
+    return () => {
+      unsubPriv();
+      unsubInv();
+      unsubAuto86();
+    };
   }, [canReadPrivate]);
 
   // Smooth one-time migration from legacy public doc -> private doc on first Admin open
@@ -386,6 +410,10 @@ export function PortalDataProvider({
     setMyBillId(bill.bill_id);
   }, []);
 
+  const dismissAuto86Alert = React.useCallback(() => {
+    setLatestAuto86Alert(null);
+  }, []);
+
   return (
     <PortalDataContext.Provider
       value={{
@@ -393,6 +421,10 @@ export function PortalDataProvider({
         cafeMissing,
         cafePrivate,
         cafePrivateLoaded,
+        cafeInventory,
+        cafeInventoryLoaded,
+        latestAuto86Alert,
+        dismissAuto86Alert,
         staffAuthState,
         guestUid,
         guestAuthReady,

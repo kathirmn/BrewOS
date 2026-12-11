@@ -4,6 +4,7 @@ import {
   BillItem,
   BillSource,
   CafeDoc,
+  CafeInventoryDoc,
   CafePrivateDoc,
   CustomerProfileDoc,
   DailySummaryDoc,
@@ -19,6 +20,7 @@ import {
   PaymentSplits,
   ServiceRequest,
   Station,
+  StockLogDoc,
   TableInfo,
 } from '../types/brewos';
 import { computeBillTotals, getLocalDateKey, roundMoney } from '../utils/billing';
@@ -1001,16 +1003,21 @@ export function createInitialCafeDoc(cafeId = 'default_cafe'): CafeDoc {
 export interface LocalStoreSnapshot {
   cafe: CafeDoc;
   cafePrivate?: CafePrivateDoc;
+  cafeInventory?: CafeInventoryDoc;
   bills: Bill[];
   kots: KOT[];
   serviceRequests: ServiceRequest[];
   auditLogs: AuditLog[];
   expenses?: ExpenseDoc[];
+  stockLogs?: StockLogDoc[];
   dailySummaries: Record<string, DailySummaryDoc>;
   customers: Record<string, CustomerProfileDoc>;
   lastBillNumber?: number;
   takeawayTokenDate?: string;
   lastTakeawayToken?: number;
+  aggregatorCounterDate?: string;
+  lastZomatoFallbackSeq?: number;
+  lastSwiggyFallbackSeq?: number;
   invoiceFy?: string;
   lastInvoiceNumber?: number;
 }

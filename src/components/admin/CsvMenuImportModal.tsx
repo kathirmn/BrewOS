@@ -150,7 +150,7 @@ export function CsvMenuImportModal({
                   1. Prepare &amp; Upload CSV
                 </p>
                 <p className="text-xs text-[#6E6359]">
-                  Columns: <span className="font-mono">Category, Name, Price, Dietary, Station, Description, TaxExempt</span>
+                  Columns: <span className="font-mono">Category, Name, Price, Diet, Station, TaxExempt, Popular, Description, AggregatorPrice (optional)</span>
                 </p>
               </div>
               <button
@@ -297,6 +297,9 @@ export function CsvMenuImportModal({
                           <th className="py-2 px-3">Category</th>
                           <th className="py-2 px-3">Dish Name</th>
                           <th className="py-2 px-3 text-right">Price</th>
+                          {preview.validRows.some((r) => r.aggregatorPrice !== undefined) && (
+                            <th className="py-2 px-3 text-right">Agg Price</th>
+                          )}
                           <th className="py-2 px-3">Diet</th>
                           <th className="py-2 px-3">Station</th>
                           <th className="py-2 px-3">Tax</th>
@@ -315,6 +318,13 @@ export function CsvMenuImportModal({
                             <td className="py-2 px-3 text-right font-mono font-bold tabular-nums">
                               {formatINR(row.price)}
                             </td>
+                            {preview.validRows.some((r) => r.aggregatorPrice !== undefined) && (
+                              <td className="py-2 px-3 text-right font-mono tabular-nums text-[#B91C1C]">
+                                {row.aggregatorPrice !== undefined
+                                  ? formatINR(row.aggregatorPrice)
+                                  : 'Auto'}
+                              </td>
+                            )}
                             <td className="py-2 px-3 whitespace-nowrap">
                               {row.dietary === 'NON_VEG'
                                 ? 'Non-Veg'

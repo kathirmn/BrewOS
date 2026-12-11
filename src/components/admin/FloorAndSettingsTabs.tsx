@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   Activity,
   AlertTriangle,
+  Bike,
   Bluetooth,
   Check,
   Clock,
@@ -28,6 +29,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import {
+  AggregatorConfig,
   CafeDoc,
   DbTelemetry,
   OnlineTakeawayApprovalMode,
@@ -48,7 +50,12 @@ import {
   DEFAULT_MISSING_REGULAR_WHATSAPP_TEMPLATE,
   DEFAULT_VIP_WHATSAPP_TEMPLATE,
 } from '../../utils/analytics';
-import { formatINR, getCafeInitials, sanitizeHttpUrl } from '../../utils/billing';
+import {
+  formatINR,
+  getCafeInitials,
+  resolveAggregatorConfig,
+  sanitizeHttpUrl,
+} from '../../utils/billing';
 import {
   applyBrandAccentCssVars,
   BRAND_ACCENT_PRESETS,
@@ -600,6 +607,7 @@ export function SettingsTab({
     taxMode: (cafe.settings.taxMode ?? 'EXCLUSIVE') as TaxMode,
     gstRatePercent: cafe.settings.gstRatePercent ?? 5,
     brandAccentColor: sanitizeBrandAccentHex(cafe.settings.brandAccentColor),
+    aggregatorConfig: resolveAggregatorConfig(cafe.settings),
   });
 
   // 4-6 digit hashed Role PIN drafts (blank = keep existing PIN)
@@ -665,6 +673,7 @@ export function SettingsTab({
       taxMode: (cafe.settings.taxMode ?? 'EXCLUSIVE') as TaxMode,
       gstRatePercent: cafe.settings.gstRatePercent ?? 5,
       brandAccentColor: sanitizeBrandAccentHex(cafe.settings.brandAccentColor),
+      aggregatorConfig: resolveAggregatorConfig(cafe.settings),
     });
     setLogoPreviewFailed(false);
   }, [cafe]);
@@ -914,6 +923,24 @@ export function SettingsTab({
             settings.onlineTakeawayApprovalMode || 'ADMIN_APPROVAL',
           storePhone: (settings.storePhone || '').replace(/[^\d+\s-]/g, '').trim(),
           googleMapsUrl: trimmedMapsUrl,
+          aggregatorConfig: {
+            enabled: settings.aggregatorConfig.enabled !== false,
+            zomatoEnabled: settings.aggregatorConfig.zomatoEnabled !== false,
+            swiggyEnabled: settings.aggregatorConfig.swiggyEnabled !== false,
+            defaultMarkupPercent: Math.max(
+              0,
+              Math.min(100, Number(settings.aggregatorConfig.defaultMarkupPercent) || 0)
+            ),
+            zomatoCommissionPercent: Math.max(
+              0,
+              Math.min(60, Number(settings.aggregatorConfig.zomatoCommissionPercent) || 0)
+            ),
+            swiggyCommissionPercent: Math.max(
+              0,
+              Math.min(60, Number(settings.aggregatorConfig.swiggyCommissionPercent) || 0)
+            ),
+            applyParcelCharge: settings.aggregatorConfig.applyParcelCharge !== false,
+          } satisfies AggregatorConfig,
         },
       });
       applyBrandAccentCssVars(cleanAccent);
@@ -1879,6 +1906,225 @@ export function SettingsTab({
                   />
                 </div>
               </div>
+            </section>
+
+            {/* Delivery Aggregators (Zomato & Swiggy — Manual Channel Mode) */}
+            <section className="bg-white rounded-2xl border border-[#E7E2D8] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Bike className="w-5 h-5 text-[#E23744] shrink-0" />
+                  <div>
+                    <h3 className="text-base font-bold text-[#1C1613]">
+                      Delivery Aggregators (Zomato &amp; Swiggy)
+                    </h3>
+                    <p className="text-xs text-[#6E6359]">
+                      ₹0/month Manual Channel Mode · Isolated from Cash Drawer &amp; auto-tagged u/s 9(5) CGST Act.
+                    </p>
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-2 min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FAF8F4] text-xs font-bold text-[#1C1613] cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={settings.aggregatorConfig.enabled}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        aggregatorConfig: {
+                          ...settings.aggregatorConfig,
+                          enabled: e.target.checked,
+                        },
+                      })
+                    }
+                    className="w-4 h-4 accent-[#E23744]"
+                  />
+                  <span>
+                    {settings.aggregatorConfig.enabled ? 'Enabled' : 'Hidden in POS'}
+                  </span>
+                </label>
+              </div>
+
+              {settings.aggregatorConfig.enabled && (
+                <div className="space-y-4">
+                  {/* Channel Toggles */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] cursor-pointer">
+                      <div className="flex items-center gap-2.5">
+                        <span className="px-2 py-0.5 rounded-md bg-[#E23744] text-white text-[11px] font-bold">
+                          ZOMATO
+                        </span>
+                        <span className="text-xs font-semibold text-[#1C1613]">
+                          Accept Zomato Orders
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.aggregatorConfig.zomatoEnabled}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            aggregatorConfig: {
+                              ...settings.aggregatorConfig,
+                              zomatoEnabled: e.target.checked,
+                            },
+                          })
+                        }
+                        className="w-4 h-4 accent-[#E23744]"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-[#EAE4D9] bg-[#FAF8F4] cursor-pointer">
+                      <div className="flex items-center gap-2.5">
+                        <span className="px-2 py-0.5 rounded-md bg-[#FC8019] text-white text-[11px] font-bold">
+                          SWIGGY
+                        </span>
+                        <span className="text-xs font-semibold text-[#1C1613]">
+                          Accept Swiggy Orders
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.aggregatorConfig.swiggyEnabled}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            aggregatorConfig: {
+                              ...settings.aggregatorConfig,
+                              swiggyEnabled: e.target.checked,
+                            },
+                          })
+                        }
+                        className="w-4 h-4 accent-[#FC8019]"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Markup & Commission Inputs */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#6E6359] mb-1">
+                        Default Menu Markup (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={settings.aggregatorConfig.defaultMarkupPercent}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            aggregatorConfig: {
+                              ...settings.aggregatorConfig,
+                              defaultMarkupPercent: Math.max(
+                                0,
+                                Math.min(100, Number(e.target.value) || 0)
+                              ),
+                            },
+                          })
+                        }
+                        className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-sm tabular-nums"
+                      />
+                      <p className="text-[11px] text-[#6E6359] mt-1 font-mono tabular-nums">
+                        ₹200 dine-in →{' '}
+                        {formatINR(
+                          Math.round(
+                            200 *
+                              (1 +
+                                (Number(settings.aggregatorConfig.defaultMarkupPercent) ||
+                                  0) /
+                                  100)
+                          )
+                        )}{' '}
+                        on apps
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-[#6E6359] mb-1">
+                        Zomato Est. Commission (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        step={0.5}
+                        value={settings.aggregatorConfig.zomatoCommissionPercent}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            aggregatorConfig: {
+                              ...settings.aggregatorConfig,
+                              zomatoCommissionPercent: Math.max(
+                                0,
+                                Math.min(60, Number(e.target.value) || 0)
+                              ),
+                            },
+                          })
+                        }
+                        className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-sm tabular-nums"
+                      />
+                      <p className="text-[11px] text-[#6E6359] mt-1">
+                        Used for weekly bank payout estimate
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-[#6E6359] mb-1">
+                        Swiggy Est. Commission (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        step={0.5}
+                        value={settings.aggregatorConfig.swiggyCommissionPercent}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            aggregatorConfig: {
+                              ...settings.aggregatorConfig,
+                              swiggyCommissionPercent: Math.max(
+                                0,
+                                Math.min(60, Number(e.target.value) || 0)
+                              ),
+                            },
+                          })
+                        }
+                        className="w-full min-h-[44px] px-3 rounded-xl border border-[#E2DACD] bg-[#FBF9F5] font-mono text-sm tabular-nums"
+                      />
+                      <p className="text-[11px] text-[#6E6359] mt-1">
+                        Snapshotted on each settled order
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Packaging Inheritance */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#EAE4D9]">
+                    <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-[#1C1613] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settings.aggregatorConfig.applyParcelCharge}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            aggregatorConfig: {
+                              ...settings.aggregatorConfig,
+                              applyParcelCharge: e.target.checked,
+                            },
+                          })
+                        }
+                        className="w-4 h-4 accent-[#9A4D1A]"
+                      />
+                      <span>
+                        Apply cafe parcel packaging charge to Zomato &amp; Swiggy orders by default (cashier can waive in 1 tap)
+                      </span>
+                    </label>
+                    <p className="text-[11px] text-[#6E6359]">
+                      Never shown to dine-in QR or direct takeaway guests.
+                    </p>
+                  </div>
+                </div>
+              )}
             </section>
           </div>
         )}

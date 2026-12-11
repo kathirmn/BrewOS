@@ -25,11 +25,14 @@ import {
 } from 'firebase/firestore';
 import {
   AdminRole,
+  AggregatorChannel,
   AuditLog,
+  Auto86AlertEvent,
   Bill,
   BillItem,
   BillSource,
   CafeDoc,
+  CafeInventoryDoc,
   CafePrivateDoc,
   CafeSettings,
   CartItem,
@@ -37,19 +40,26 @@ import {
   DailySummaryDoc,
   DbTelemetry,
   DiscountType,
+  DishRecipe,
   ExpenseCategory,
   ExpenseDoc,
   ExpensePaymentMode,
+  InventoryDisplayUnit,
+  InventoryItem,
   KOT,
   KOTItem,
   KOTStatus,
   MenuItem,
+  OrderChannel,
   OrderType,
   PaymentMethod,
   PaymentSplits,
   ServiceRequest,
   ServiceRequestType,
   Station,
+  StockLogDoc,
+  StockLogPaymentMode,
+  TakeawayPackagingLine,
 } from '../types/brewos';
 import {
   buildSevenDayDemoDataset,
@@ -59,10 +69,14 @@ import {
 } from '../data/seedMenu';
 import {
   calculateParcelCharge,
+  computeAggregatorPayout,
   computeBillTotals,
   formatBillNumber,
   getLocalDateKey,
   getNormalizedBillSplits,
+  getOrderChannel,
+  isAggregatorChannel,
+  isAggregatorOrder,
   isOnlineTakeawayOrder,
   isTakeawayOrder,
   roundMoney,
@@ -82,6 +96,17 @@ import {
   sanitizeSummaryMapKey,
   SLA_BREACH_THRESHOLD_MS,
 } from '../utils/analytics';
+import {
+  buildStarterCafeInventory,
+  computeKotInventoryDeltas,
+  computeWeightedAvgCostPerDisplayUnit,
+  createEmptyInventoryDoc,
+  formatSignedStockDelta,
+  getCostPerBaseUnit,
+  mapInventoryCategoryToExpenseCategory,
+  resolveOrderLineRecipeDeltas,
+  toBaseUnits,
+} from '../utils/inventoryMath';
 import {
   formatInvoiceNumber,
   getBillTaxableValue,
@@ -104,6 +129,7 @@ export { FIREBASE_CONFIG, IS_FIREBASE_LIVE };
 export const CAFE_DOC_ID = 'default_cafe';
 export const CAFE_PRIVATE_DOC_ID = 'default_cafe_private';
 export const CAFE_COUNTERS_DOC_ID = 'default_cafe_counters';
+export const CAFE_INVENTORY_DOC_ID = 'default_cafe_inventory';
 export const LOCAL_STORE_KEY = 'brewos_local_db_v2';
 export const LOCAL_WIPED_FLAG_KEY = 'brewos_local_wiped_v1';
 const BROADCAST_CHANNEL_NAME = 'brewos_sync_channel_v2';
@@ -115,7 +141,8 @@ export type RootCollectionName =
   | 'dailySummaries'
   | 'customers'
   | 'expenses'
-  | 'auditLogs';
+  | 'auditLogs'
+  | 'stockLogs';
 
 export function isEffectiveFirebaseLive(): boolean {
   return IS_FIREBASE_LIVE;
@@ -131,6 +158,10 @@ export function tenantPrivateDocRef(db: Firestore) {
 
 export function tenantCountersDocRef(db: Firestore) {
   return doc(db, 'cafes', CAFE_COUNTERS_DOC_ID);
+}
+
+export function tenantInventoryDocRef(db: Firestore) {
+  return doc(db, 'cafes', CAFE_INVENTORY_DOC_ID);
 }
 
 export function tenantColRef(db: Firestore, name: RootCollectionName) {
@@ -266,6 +297,10 @@ export function readLocalStore(): LocalStoreSnapshot {
     if (!Array.isArray(parsed.bills)) parsed.bills = [];
     if (!Array.isArray(parsed.auditLogs)) parsed.auditLogs = [];
     if (!Array.isArray(parsed.expenses)) parsed.expenses = [];
+    if (!Array.isArray(parsed.stockLogs)) parsed.stockLogs = [];
+    if (!parsed.cafeInventory || typeof parsed.cafeInventory !== 'object') {
+      parsed.cafeInventory = createEmptyInventoryDoc();
+    }
     if (!parsed.cafePrivate || typeof parsed.cafePrivate !== 'object') {
       parsed.cafePrivate = {
         staffAuth: parsed.cafe.settings?.staffAuth || { authVersion: 1 },
@@ -384,12 +419,17 @@ function buildFirestoreBillSummaryMergePayload(
   customerKind: 'NEW' | 'REPEAT' | 'WALKIN'
 ): Record<string, unknown> {
   const ts = bill.paid_at || bill.created_at || Date.now();
-  const takeaway = isTakeawayOrder(bill);
-  const onlineTakeaway = isOnlineTakeawayOrder(bill);
+  const channel = getOrderChannel(bill);
+  const isAgg = isAggregatorChannel(channel);
+  const takeaway = !isAgg && isTakeawayOrder(bill);
+  const onlineTakeaway = !isAgg && isOnlineTakeawayOrder(bill);
   const splits = getNormalizedBillSplits(bill);
   const parcel = roundMoney(bill.parcel_charge || 0);
   const discount = roundMoney(bill.discount_amount || 0);
-  const taxable = getBillTaxableValue(bill);
+  const gross = roundMoney(bill.total || 0);
+  const taxable = isAgg ? 0 : getBillTaxableValue(bill);
+  const cgst = isAgg ? 0 : roundMoney(bill.cgst_amount || 0);
+  const sgst = isAgg ? 0 : roundMoney(bill.sgst_amount || 0);
   const hourKey = getHourBucketKey(bill.created_at || ts);
 
   const categoryRevenue: Record<string, unknown> = {};
@@ -449,13 +489,13 @@ function buildFirestoreBillSummaryMergePayload(
     date: dateKey,
     dayOfWeek: getDayOfWeekFromDateKey(dateKey),
     paidBillsCount: increment(1),
-    dineInCount: increment(takeaway ? 0 : 1),
+    dineInCount: increment(!isAgg && !takeaway ? 1 : 0),
     takeawayCount: increment(takeaway ? 1 : 0),
     onlineTakeawayCount: increment(onlineTakeaway ? 1 : 0),
-    grossRevenue: increment(roundMoney(bill.total || 0)),
+    grossRevenue: increment(gross),
     taxableSubtotal: increment(taxable),
-    cgstTotal: increment(roundMoney(bill.cgst_amount || 0)),
-    sgstTotal: increment(roundMoney(bill.sgst_amount || 0)),
+    cgstTotal: increment(cgst),
+    sgstTotal: increment(sgst),
     parcelTotal: increment(parcel),
     discountTotal: increment(discount),
     cashTotal: increment(splits.cash),
@@ -464,6 +504,28 @@ function buildFirestoreBillSummaryMergePayload(
     hourlyOrders: { [hourKey]: increment(1) },
     updated_at: Date.now(),
   };
+
+  if (isAgg) {
+    const payout =
+      bill.estimatedCommissionInr !== undefined &&
+      bill.estimatedNetPayoutInr !== undefined
+        ? {
+            estimatedCommissionInr: roundMoney(bill.estimatedCommissionInr),
+            estimatedNetPayoutInr: roundMoney(bill.estimatedNetPayoutInr),
+          }
+        : computeAggregatorPayout(gross, channel);
+
+    if (channel === 'ZOMATO') {
+      payload.zomatoOrders = increment(1);
+      payload.zomatoRevenue = increment(gross);
+      payload.zomatoEstPayout = increment(payout.estimatedNetPayoutInr);
+    } else {
+      payload.swiggyOrders = increment(1);
+      payload.swiggyRevenue = increment(gross);
+      payload.swiggyEstPayout = increment(payout.estimatedNetPayoutInr);
+    }
+    payload.aggregatorCommissionEst = increment(payout.estimatedCommissionInr);
+  }
 
   if (customerKind === 'NEW') {
     payload.newCustomerVisits = increment(1);
@@ -1981,6 +2043,63 @@ export async function allocateGstInvoiceNumberAtomic(
   return allocated;
 }
 
+/**
+ * Daily auto-fallback External Order ID allocator for peak-rush Zomato/Swiggy entry
+ * (e.g. ZOM-01, ZOM-02 / SWG-01, SWG-02) stored inside isolated `cafes/default_cafe_counters`.
+ */
+export async function allocateAggregatorFallbackIdAtomic(
+  channel: AggregatorChannel
+): Promise<string> {
+  const today = getLocalDateKey();
+  const prefix = channel === 'ZOMATO' ? 'ZOM' : 'SWG';
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const sameDay = store.aggregatorCounterDate === today;
+    const prevZom = sameDay ? Number(store.lastZomatoFallbackSeq) || 0 : 0;
+    const prevSwg = sameDay ? Number(store.lastSwiggyFallbackSeq) || 0 : 0;
+    const nextSeq = channel === 'ZOMATO' ? prevZom + 1 : prevSwg + 1;
+    store.aggregatorCounterDate = today;
+    store.lastZomatoFallbackSeq = channel === 'ZOMATO' ? nextSeq : prevZom;
+    store.lastSwiggyFallbackSeq = channel === 'SWIGGY' ? nextSeq : prevSwg;
+    writeLocalStore(store);
+    trackWrites(1);
+    return `${prefix}-${String(nextSeq).padStart(2, '0')}`;
+  }
+
+  const db = getFirestoreDb();
+  const counterRef = tenantCountersDocRef(db);
+  const nextSeq = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(counterRef);
+    const data = snap.exists()
+      ? (snap.data() as {
+          aggregatorCounterDate?: string;
+          lastZomatoFallbackSeq?: number;
+          lastSwiggyFallbackSeq?: number;
+        })
+      : {};
+    const sameDay = data.aggregatorCounterDate === today;
+    const prevZom = sameDay ? Number(data.lastZomatoFallbackSeq) || 0 : 0;
+    const prevSwg = sameDay ? Number(data.lastSwiggyFallbackSeq) || 0 : 0;
+    const allocated = channel === 'ZOMATO' ? prevZom + 1 : prevSwg + 1;
+    tx.set(
+      counterRef,
+      {
+        aggregatorCounterDate: today,
+        lastZomatoFallbackSeq: channel === 'ZOMATO' ? allocated : prevZom,
+        lastSwiggyFallbackSeq: channel === 'SWIGGY' ? allocated : prevSwg,
+        updated_at: Date.now(),
+      },
+      { merge: true }
+    );
+    return allocated;
+  });
+
+  trackReads(1);
+  trackWrites(1);
+  return `${prefix}-${String(nextSeq).padStart(2, '0')}`;
+}
+
 // ============================================================================
 // ATOMIC MUTATIONS (Decoupled Bill vs. KOT Lifecycle & Station Auto-Splitting)
 // ============================================================================
@@ -1993,6 +2112,9 @@ export interface PlaceOrderParams {
   existingBillId?: string | null;
   prepaidUpi?: boolean;
   orderType?: OrderType;
+  channel?: OrderChannel;
+  aggregatorOrderId?: string;
+  riderOtp?: string;
   parcelChargeWaived?: boolean;
   cafeSettings?: CafeSettings;
   pickupTimeLabel?: string;
@@ -2036,7 +2158,28 @@ export async function placeOrderAtomic(
   // Always preserve existing guest_uid on add-ons (even when staff adds items to a guest's bill!)
   const billGuestUid = existingBill?.guest_uid || resolvedGuestUid;
 
-  const effectiveOrderType: OrderType = existingBill
+  const requestedChannel: OrderChannel | null =
+    params.channel && isAggregatorChannel(params.channel)
+      ? params.channel
+      : params.source === 'ZOMATO' || params.source === 'SWIGGY'
+      ? params.source
+      : null;
+
+  const effectiveChannel: OrderChannel = existingBill
+    ? getOrderChannel(existingBill)
+    : requestedChannel
+    ? requestedChannel
+    : params.source === 'ONLINE_TAKEAWAY'
+    ? 'ONLINE_TAKEAWAY'
+    : params.orderType === 'TAKEAWAY' || params.tableId === 'Takeaway'
+    ? 'TAKEAWAY'
+    : 'DINE_IN';
+
+  const isAgg = isAggregatorChannel(effectiveChannel);
+
+  const effectiveOrderType: OrderType = isAgg
+    ? 'TAKEAWAY'
+    : existingBill
     ? isTakeawayOrder(existingBill)
       ? 'TAKEAWAY'
       : 'DINE_IN'
@@ -2045,23 +2188,53 @@ export async function placeOrderAtomic(
         ? 'TAKEAWAY'
         : 'DINE_IN');
 
-  const effectiveTableId =
-    effectiveOrderType === 'TAKEAWAY'
-      ? 'Takeaway'
-      : existingBill
-      ? existingBill.table_id
-      : params.tableId;
+  const effectiveTableId = isAgg
+    ? effectiveChannel === 'ZOMATO'
+      ? 'Zomato'
+      : 'Swiggy'
+    : effectiveOrderType === 'TAKEAWAY'
+    ? 'Takeaway'
+    : existingBill
+    ? existingBill.table_id
+    : params.tableId;
 
-  // Allocate race-safe daily Takeaway token ONLY for brand-new Takeaway bills
+  const effectiveSource: BillSource = isAgg
+    ? effectiveChannel
+    : existingBill
+    ? existingBill.source
+    : params.source;
+
+  // Allocate race-safe daily Takeaway token ONLY for brand-new direct Takeaway bills
   let tokenNumber: string | null = existingBill?.token_number ?? null;
-  if (!existingBill && effectiveOrderType === 'TAKEAWAY') {
+  if (!existingBill && !isAgg && effectiveOrderType === 'TAKEAWAY') {
     tokenNumber = await allocateTakeawayTokenAtomic();
   }
+
+  // External Order ID for Zomato / Swiggy: optional with auto-fallback daily ID (ZOM-01 / SWG-01)
+  let resolvedAggregatorOrderId: string | undefined =
+    existingBill?.aggregatorOrderId;
+  if (!existingBill && isAgg) {
+    const cleaned = (params.aggregatorOrderId || '')
+      .trim()
+      .replace(/^#+/, '')
+      .slice(0, 12);
+    resolvedAggregatorOrderId =
+      cleaned.length > 0
+        ? cleaned
+        : await allocateAggregatorFallbackIdAtomic(effectiveChannel);
+  }
+
+  const resolvedRiderOtp: string | undefined = existingBill
+    ? existingBill.riderOtp
+    : (params.riderOtp || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 6) ||
+      undefined;
 
   const resolvedCustomerName = existingBill
     ? existingBill.customer_name
     : params.customerName.trim() ||
-      (effectiveOrderType === 'TAKEAWAY'
+      (isAgg
+        ? `${effectiveChannel === 'ZOMATO' ? 'Zomato' : 'Swiggy'} #${resolvedAggregatorOrderId}`
+        : effectiveOrderType === 'TAKEAWAY'
         ? `Takeaway ${tokenNumber || ''}`.trim()
         : 'Walk-in Guest');
 
@@ -2076,7 +2249,8 @@ export async function placeOrderAtomic(
   const newBillItems: BillItem[] = [];
   const createdKots: KOT[] = [];
 
-  for (const station of stationsToDispatch) {
+  for (let stationIdx = 0; stationIdx < stationsToDispatch.length; stationIdx += 1) {
+    const station = stationsToDispatch[stationIdx];
     const kotId = isPendingApproval ? '' : generateShortId('KOT');
     const stationCartItems = groupedByStation[station];
     const kotItems: KOTItem[] = [];
@@ -2123,17 +2297,24 @@ export async function placeOrderAtomic(
         ...(displayNumber ? { display_number: displayNumber } : {}),
         table_id: effectiveTableId,
         order_type: effectiveOrderType,
+        channel: effectiveChannel,
+        ...(resolvedAggregatorOrderId
+          ? { aggregatorOrderId: resolvedAggregatorOrderId }
+          : {}),
+        ...(resolvedRiderOtp ? { riderOtp: resolvedRiderOtp } : {}),
+        ...(stationIdx > 0 ? { skip_packaging_deduction: true } : {}),
         token_number: tokenNumber,
         ...(params.pickupTimeLabel ? { pickup_time_label: params.pickupTimeLabel } : {}),
         customer_name: resolvedCustomerName,
         ...(resolvedCustomerPhone ? { customer_phone: resolvedCustomerPhone } : {}),
         ...(billGuestUid ? { guest_uid: billGuestUid } : {}),
         is_addon: isAddon,
-        source: params.source,
+        source: effectiveSource,
         station,
         items: kotItems,
         status: 'PENDING',
-        bill_paid_early: Boolean(params.prepaidUpi),
+        bill_paid_early: Boolean(params.prepaidUpi && !isAgg),
+        inventory_deducted: false,
         created_at: now,
         finished_at: null,
       });
@@ -2151,11 +2332,11 @@ export async function placeOrderAtomic(
     : Boolean(params.parcelChargeWaived);
 
   const parcelCharge =
-    effectiveOrderType === 'TAKEAWAY'
+    isAgg || effectiveOrderType === 'TAKEAWAY'
       ? params.cafeSettings
         ? calculateParcelCharge(
             combinedItems,
-            'TAKEAWAY',
+            isAgg ? effectiveChannel : 'TAKEAWAY',
             params.cafeSettings,
             parcelWaived
           )
@@ -2171,20 +2352,38 @@ export async function placeOrderAtomic(
     discountType,
     discountValue,
     parcelCharge,
-    activeTaxConfig
+    activeTaxConfig,
+    isAgg
   );
 
-  const effectivePrepaid = Boolean(params.prepaidUpi && !isPendingApproval);
+  const effectivePrepaid = Boolean(params.prepaidUpi && !isPendingApproval && !isAgg);
   const prepaidInvoiceNumber =
     effectivePrepaid && !existingBill
       ? await allocateGstInvoiceNumberAtomic(now)
       : existingBill?.invoice_number;
+
+  // Compact KOT status map stored on Bill for zero-extra-listener KDS progress on Admin Live Tables
+  const nextKotStatuses: Record<string, KOTStatus> = {
+    ...(existingBill?.kds_kot_statuses || {}),
+  };
+  for (const kot of createdKots) {
+    nextKotStatuses[kot.kot_id] = kot.status;
+  }
 
   const bill: Bill = existingBill
     ? {
         ...existingBill,
         ...(billGuestUid ? { guest_uid: billGuestUid } : {}),
         order_type: effectiveOrderType,
+        channel: effectiveChannel,
+        ...(resolvedAggregatorOrderId
+          ? { aggregatorOrderId: resolvedAggregatorOrderId }
+          : {}),
+        ...(resolvedRiderOtp ? { riderOtp: resolvedRiderOtp } : {}),
+        ...(isAgg ? { gstPaidByAggregator: true } : {}),
+        ...(Object.keys(nextKotStatuses).length > 0
+          ? { kds_kot_statuses: nextKotStatuses }
+          : {}),
         token_number: tokenNumber,
         parcel_charge_waived: parcelWaived,
         items: combinedItems,
@@ -2197,6 +2396,15 @@ export async function placeOrderAtomic(
         cafe_id: CAFE_DOC_ID,
         table_id: effectiveTableId,
         order_type: effectiveOrderType,
+        channel: effectiveChannel,
+        ...(resolvedAggregatorOrderId
+          ? { aggregatorOrderId: resolvedAggregatorOrderId }
+          : {}),
+        ...(resolvedRiderOtp ? { riderOtp: resolvedRiderOtp } : {}),
+        ...(isAgg ? { gstPaidByAggregator: true } : {}),
+        ...(Object.keys(nextKotStatuses).length > 0
+          ? { kds_kot_statuses: nextKotStatuses }
+          : {}),
         token_number: tokenNumber,
         ...(params.pickupTimeLabel ? { pickup_time_label: params.pickupTimeLabel } : {}),
         parcel_charge_waived: parcelWaived,
@@ -2204,7 +2412,7 @@ export async function placeOrderAtomic(
         customer_phone: resolvedCustomerPhone,
         ...(billGuestUid ? { guest_uid: billGuestUid } : {}),
         session_token: generateSessionToken(),
-        source: params.source,
+        source: effectiveSource,
         status: isPendingApproval
           ? 'PENDING_APPROVAL'
           : effectivePrepaid
@@ -2220,8 +2428,8 @@ export async function placeOrderAtomic(
         ...(effectivePrepaid ? { paid_month: getLocalMonthKey(now) } : {}),
       };
 
-  const prepaidDateKey = params.prepaidUpi ? getLocalDateKey(now) : '';
-  const prepaidPhone10 = params.prepaidUpi
+  const prepaidDateKey = effectivePrepaid ? getLocalDateKey(now) : '';
+  const prepaidPhone10 = effectivePrepaid
     ? normalize10DigitPhone(bill.customer_phone)
     : null;
 
@@ -2236,7 +2444,7 @@ export async function placeOrderAtomic(
     store.kots.push(...createdKots);
 
     let extraWrites = 0;
-    if (params.prepaidUpi && !existingBill) {
+    if (effectivePrepaid && !existingBill) {
       let customerKind: 'NEW' | 'REPEAT' | 'WALKIN' = 'WALKIN';
       if (prepaidPhone10) {
         const existingCust = store.customers[prepaidPhone10];
@@ -2272,12 +2480,30 @@ export async function placeOrderAtomic(
 
     writeLocalStore(store);
     trackWrites(1 + createdKots.length + extraWrites);
+
+    // Staff-created orders deduct inventory atomically on creation (0 customer reads/writes)
+    if (!isGuestOrigin && createdKots.length > 0) {
+      try {
+        await deductInventoryForKotsIdempotent({
+          kotIds: createdKots.map((k) => k.kot_id),
+          includeTakeawayPackaging: !isAddon && (effectiveOrderType === 'TAKEAWAY' || isAgg),
+          sourceLabel: isAgg
+            ? `${effectiveChannel === 'ZOMATO' ? 'Zomato' : 'Swiggy'} Order`
+            : params.source === 'ADMIN_POS'
+            ? 'Counter POS Order'
+            : 'KDS Assisted Order',
+        });
+      } catch (err) {
+        console.warn('[BrewOS] Staff order inventory deduction skipped:', err);
+      }
+    }
+
     return { bill, createdKots };
   }
 
   const db = getFirestoreDb();
   let prepaidCustomerKind: 'NEW' | 'REPEAT' | 'WALKIN' = 'WALKIN';
-  if (params.prepaidUpi && !existingBill && prepaidPhone10) {
+  if (effectivePrepaid && !existingBill && prepaidPhone10) {
     const custSnap = await getDoc(tenantDocRef(db, 'customers', prepaidPhone10));
     trackReads(1);
     const existingCust = custSnap.exists()
@@ -2294,7 +2520,7 @@ export async function placeOrderAtomic(
   }
 
   let extraWrites = 0;
-  if (params.prepaidUpi && !existingBill) {
+  if (effectivePrepaid && !existingBill) {
     batch.set(
       tenantDocRef(db, 'dailySummaries', prepaidDateKey),
       buildFirestoreBillSummaryMergePayload(
@@ -2325,13 +2551,38 @@ export async function placeOrderAtomic(
 
   await batch.commit();
   trackWrites(1 + createdKots.length + extraWrites);
+
+  // Staff-created orders deduct inventory atomically on creation (0 customer reads/writes)
+  if (!isGuestOrigin && createdKots.length > 0) {
+    try {
+      await deductInventoryForKotsIdempotent({
+        kotIds: createdKots.map((k) => k.kot_id),
+        includeTakeawayPackaging: !isAddon && (effectiveOrderType === 'TAKEAWAY' || isAgg),
+        sourceLabel: isAgg
+          ? `${effectiveChannel === 'ZOMATO' ? 'Zomato' : 'Swiggy'} Order`
+          : params.source === 'ADMIN_POS'
+          ? 'Counter POS Order'
+          : 'KDS Assisted Order',
+      });
+    } catch (err) {
+      console.warn('[BrewOS] Staff order inventory deduction skipped:', err);
+    }
+  }
+
   return { bill, createdKots };
 }
 
 export async function updateKotStatus(
   kotId: string,
   status: KOTStatus,
-  kotMeta?: Pick<KOT, 'station' | 'created_at' | 'status'>
+  kotMeta?: Pick<KOT, 'station' | 'created_at' | 'status'> & {
+    bill_id?: string;
+    inventory_deducted?: boolean;
+    order_type?: OrderType;
+    channel?: OrderChannel;
+    is_addon?: boolean;
+    skip_packaging_deduction?: boolean;
+  }
 ): Promise<void> {
   const finished_at = status === 'FINISHED' ? Date.now() : null;
   const todayKey = getLocalDateKey(finished_at || Date.now());
@@ -2346,6 +2597,23 @@ export async function updateKotStatus(
       k.kot_id === kotId ? { ...k, status, finished_at } : k
     );
 
+    // Sync lightweight KDS prep status onto parent Bill (0 extra Admin listeners)
+    const parentBillId = targetKot?.bill_id || kotMeta?.bill_id;
+    let syncedBill = false;
+    if (parentBillId) {
+      store.bills = store.bills.map((b) => {
+        if (b.bill_id !== parentBillId) return b;
+        syncedBill = true;
+        return {
+          ...b,
+          kds_kot_statuses: {
+            ...(b.kds_kot_statuses || {}),
+            [kotId]: status,
+          },
+        };
+      });
+    }
+
     if (shouldRollup && targetKot && finished_at) {
       const summary =
         store.dailySummaries[todayKey] || createEmptyDailySummary(todayKey);
@@ -2354,24 +2622,68 @@ export async function updateKotStatus(
     }
 
     writeLocalStore(store);
-    trackWrites(shouldRollup ? 2 : 1);
+    trackWrites(1 + (shouldRollup ? 1 : 0) + (syncedBill ? 1 : 0));
+
+    // Idempotent KDS deduction when starting or finishing an undeducted ticket
+    if (
+      (status === 'PREPARING' || status === 'FINISHED') &&
+      targetKot &&
+      !targetKot.inventory_deducted
+    ) {
+      try {
+        const siblingKots = store.kots.filter(
+          (k) => k.bill_id === targetKot.bill_id && !k.is_addon
+        );
+        const alreadyDeductedSibling = siblingKots.some(
+          (k) => k.kot_id !== targetKot.kot_id && k.inventory_deducted
+        );
+        const isPackagedOrder =
+          targetKot.order_type === 'TAKEAWAY' ||
+          isAggregatorChannel(targetKot.channel);
+        await deductInventoryForKotsIdempotent({
+          kotIds: [kotId],
+          includeTakeawayPackaging:
+            isPackagedOrder &&
+            !targetKot.is_addon &&
+            !targetKot.skip_packaging_deduction &&
+            !alreadyDeductedSibling,
+          sourceLabel:
+            status === 'PREPARING' ? 'KDS Start Preparing' : 'KDS Mark Finished',
+        });
+      } catch (err) {
+        console.warn('[BrewOS] KDS inventory deduction skipped:', err);
+      }
+    }
     return;
   }
 
   const db = getFirestoreDb();
+  let billIdForSync = kotMeta?.bill_id;
+
   if (status === 'FINISHED' && finished_at) {
     let station = kotMeta?.station;
     let createdAt = kotMeta?.created_at;
     let alreadyFinished = kotMeta?.status === 'FINISHED';
+    let alreadyDeducted = Boolean(kotMeta?.inventory_deducted);
+    let orderType = kotMeta?.order_type;
+    let channel = kotMeta?.channel;
+    let isAddon = Boolean(kotMeta?.is_addon);
+    let skipPkg = Boolean(kotMeta?.skip_packaging_deduction);
 
-    if (!station || !createdAt) {
+    if (!station || !createdAt || !billIdForSync) {
       const snap = await getDoc(tenantDocRef(db, 'kots', kotId));
       trackReads(1);
       if (snap.exists()) {
         const data = snap.data() as KOT;
         station = data.station;
         createdAt = data.created_at;
+        billIdForSync = data.bill_id;
         alreadyFinished = data.status === 'FINISHED';
+        alreadyDeducted = Boolean(data.inventory_deducted);
+        orderType = data.order_type;
+        channel = data.channel;
+        isAddon = Boolean(data.is_addon);
+        skipPkg = Boolean(data.skip_packaging_deduction);
       }
     }
 
@@ -2408,11 +2720,64 @@ export async function updateKotStatus(
     }
     await batch.commit();
     trackWrites(writes);
+
+    if (billIdForSync) {
+      try {
+        await updateDoc(tenantDocRef(db, 'bills', billIdForSync), {
+          [`kds_kot_statuses.${kotId}`]: status,
+        });
+        trackWrites(1);
+      } catch {
+        // Ignore if bill was already deleted/merged
+      }
+    }
+
+    if (!alreadyDeducted) {
+      try {
+        await deductInventoryForKotsIdempotent({
+          kotIds: [kotId],
+          includeTakeawayPackaging:
+            (orderType === 'TAKEAWAY' || isAggregatorChannel(channel)) &&
+            !isAddon &&
+            !skipPkg,
+          sourceLabel: 'KDS Mark Finished',
+        });
+      } catch (err) {
+        console.warn('[BrewOS] KDS finish inventory deduction skipped:', err);
+      }
+    }
     return;
   }
 
   await updateDoc(tenantDocRef(db, 'kots', kotId), { status, finished_at });
   trackWrites(1);
+
+  if (billIdForSync) {
+    try {
+      await updateDoc(tenantDocRef(db, 'bills', billIdForSync), {
+        [`kds_kot_statuses.${kotId}`]: status,
+      });
+      trackWrites(1);
+    } catch {
+      // Ignore if bill was already deleted/merged
+    }
+  }
+
+  if (status === 'PREPARING' && !kotMeta?.inventory_deducted) {
+    try {
+      await deductInventoryForKotsIdempotent({
+        kotIds: [kotId],
+        includeTakeawayPackaging:
+          (kotMeta?.order_type === 'TAKEAWAY' ||
+            isAggregatorChannel(kotMeta?.channel)) &&
+          !kotMeta?.is_addon &&
+          !kotMeta?.skip_packaging_deduction,
+        sourceLabel: 'KDS Start Preparing',
+      });
+    } catch (err) {
+      console.warn('[BrewOS] KDS preparing inventory deduction skipped:', err);
+    }
+  }
 }
 
 /**
@@ -2429,22 +2794,30 @@ export async function settleBillAtomic(
   cafeSettings?: CafeSettings
 ): Promise<Bill> {
   const now = Date.now();
+  const channel = getOrderChannel(bill);
+  const isAgg = isAggregatorChannel(channel);
   const billTaxCfg = resolveBillTaxConfig(bill, cafeSettings);
   const totals = computeBillTotals(
     bill.items,
     discountType,
     discountValue,
     bill.parcel_charge || 0,
-    billTaxCfg
+    billTaxCfg,
+    isAgg
   );
+  const effectivePaymentMethod: PaymentMethod = isAgg ? channel : paymentMethod;
   const normalizedSplits: PaymentSplits | null =
-    paymentMethod === 'Split' && paymentSplits
+    !isAgg && effectivePaymentMethod === 'Split' && paymentSplits
       ? {
           cash: roundMoney(Math.max(0, paymentSplits.cash)),
           upi: roundMoney(Math.max(0, paymentSplits.upi)),
           card: roundMoney(Math.max(0, paymentSplits.card)),
         }
       : null;
+
+  const aggPayout = isAgg
+    ? computeAggregatorPayout(totals.total, channel, cafeSettings)
+    : null;
 
   const todayKey = getLocalDateKey(now);
   const paidMonth = getLocalMonthKey(now);
@@ -2457,11 +2830,19 @@ export async function settleBillAtomic(
   const updatedBill: Bill = {
     ...bill,
     invoice_number: invoiceNumber,
+    channel,
+    ...(isAgg ? { gstPaidByAggregator: true } : {}),
+    ...(aggPayout
+      ? {
+          estimatedCommissionInr: aggPayout.estimatedCommissionInr,
+          estimatedNetPayoutInr: aggPayout.estimatedNetPayoutInr,
+        }
+      : {}),
     discount_type: discountType,
     discount_value: discountValue,
     ...totals,
     status: 'PAID',
-    payment_method: paymentMethod,
+    payment_method: effectivePaymentMethod,
     payment_splits: normalizedSplits,
     paid_at: now,
     paid_month: paidMonth,
@@ -2518,8 +2899,30 @@ export async function settleBillAtomic(
       rollupWrites += 1;
     }
 
+    const undeductedKotIds = store.kots
+      .filter((k) => k.bill_id === bill.bill_id && !k.inventory_deducted)
+      .map((k) => k.kot_id);
+    const anyAlreadyDeducted = store.kots.some(
+      (k) => k.bill_id === bill.bill_id && !k.is_addon && k.inventory_deducted
+    );
+
     writeLocalStore(store);
     trackWrites(1 + updatedKots + rollupWrites);
+
+    // Fallback idempotent deduction for bills settled before KDS touched child KOTs
+    if (undeductedKotIds.length > 0) {
+      try {
+        await deductInventoryForKotsIdempotent({
+          kotIds: undeductedKotIds,
+          includeTakeawayPackaging:
+            (isTakeawayOrder(bill) || isAgg) && !anyAlreadyDeducted,
+          sourceLabel: 'Bill Settlement Fallback',
+        });
+      } catch (err) {
+        console.warn('[BrewOS] Settlement fallback deduction skipped:', err);
+      }
+    }
+
     return updatedBill;
   }
 
@@ -2579,8 +2982,34 @@ export async function settleBillAtomic(
     rollupWrites += 1;
   }
 
+  const undeductedKotIds: string[] = [];
+  let anyNonAddonDeducted = false;
+  kotSnap.docs.forEach((kd) => {
+    const kot = kd.data() as KOT;
+    if (!kot.inventory_deducted) {
+      undeductedKotIds.push(kot.kot_id);
+    } else if (!kot.is_addon) {
+      anyNonAddonDeducted = true;
+    }
+  });
+
   await batch.commit();
   trackWrites(1 + kotWrites + rollupWrites);
+
+  // Fallback idempotent deduction for bills settled before KDS touched child KOTs
+  if (undeductedKotIds.length > 0) {
+    try {
+      await deductInventoryForKotsIdempotent({
+        kotIds: undeductedKotIds,
+        includeTakeawayPackaging:
+          (isTakeawayOrder(bill) || isAgg) && !anyNonAddonDeducted,
+        sourceLabel: 'Bill Settlement Fallback',
+      });
+    } catch (err) {
+      console.warn('[BrewOS] Settlement fallback deduction skipped:', err);
+    }
+  }
+
   return updatedBill;
 }
 
@@ -2589,12 +3018,14 @@ export async function updateBillDiscount(
   discountType: DiscountType,
   discountValue: number
 ): Promise<void> {
+  const isAgg = Boolean(bill.gstPaidByAggregator || isAggregatorOrder(bill));
   const totals = computeBillTotals(
     bill.items,
     discountType,
     discountValue,
     bill.parcel_charge || 0,
-    resolveBillTaxConfig(bill)
+    resolveBillTaxConfig(bill),
+    isAgg
   );
   const updated: Bill = {
     ...bill,
@@ -2756,12 +3187,16 @@ export async function transferBillTableAtomic(
   trackWrites(1 + kotWrites);
 }
 
-/** Void Bill Item with mandatory reason → writes immutable auditLogs entry */
+/**
+ * Void Bill Item with mandatory reason → writes immutable auditLogs entry
+ * + optional inventory reconciliation (`WASTAGE` vs `RETURN_TO_STOCK`) when KOT was already deducted.
+ */
 export async function voidBillItemAtomic(
   bill: Bill,
   itemUid: string,
   reason: string,
-  actorRole: AdminRole
+  actorRole: AdminRole,
+  voidStockAction: 'NONE' | 'WASTAGE' | 'RETURN_TO_STOCK' = 'NONE'
 ): Promise<void> {
   const targetItem = bill.items.find((i) => i.uid === itemUid);
   if (!targetItem || targetItem.voided) return;
@@ -2770,12 +3205,14 @@ export async function voidBillItemAtomic(
     i.uid === itemUid ? { ...i, voided: true, void_reason: reason.trim() } : i
   );
   const hasRemainingItems = updatedItems.some((i) => !i.voided);
+  const isAgg = Boolean(bill.gstPaidByAggregator || isAggregatorOrder(bill));
   const totals = computeBillTotals(
     updatedItems,
     bill.discount_type,
     bill.discount_value,
     hasRemainingItems ? bill.parcel_charge || 0 : 0,
-    resolveBillTaxConfig(bill)
+    resolveBillTaxConfig(bill),
+    isAgg
   );
   const updatedBill: Bill = {
     ...bill,
@@ -2783,6 +3220,7 @@ export async function voidBillItemAtomic(
     ...totals,
   };
 
+  const now = Date.now();
   const auditEntry: AuditLog = {
     log_id: generateShortId('AUD'),
     action: 'VOID_ITEM',
@@ -2792,10 +3230,11 @@ export async function voidBillItemAtomic(
     item_amount: targetItem.unit_price * targetItem.quantity,
     reason: reason.trim(),
     actor_role: actorRole,
-    created_at: Date.now(),
+    created_at: now,
   };
 
   const voidTodayKey = getLocalDateKey(auditEntry.created_at);
+  const recordedBy: 'Cashier' | 'Owner' = actorRole === 'OWNER' ? 'Owner' : 'Cashier';
 
   if (!isEffectiveFirebaseLive()) {
     const store = readLocalStore();
@@ -2807,8 +3246,65 @@ export async function voidBillItemAtomic(
       store.dailySummaries[voidTodayKey] || createEmptyDailySummary(voidTodayKey);
     applyVoidToDailySummary(summary, auditEntry.item_amount);
     store.dailySummaries[voidTodayKey] = summary;
+
+    let extraWrites = 0;
+    if (voidStockAction !== 'NONE' && store.cafeInventory) {
+      const deltas = resolveOrderLineRecipeDeltas(
+        {
+          menu_item_id: targetItem.menu_item_id,
+          quantity: targetItem.quantity,
+          modifiers: targetItem.modifiers,
+        },
+        store.cafeInventory
+      );
+      const entries = Object.entries(deltas).filter(([, q]) => q > 0);
+      if (entries.length > 0) {
+        const nextItems = { ...store.cafeInventory.items };
+        const newLogs: StockLogDoc[] = [];
+        for (const [ingId, baseQty] of entries) {
+          const ing = nextItems[ingId];
+          if (!ing) continue;
+          const costInr = roundMoney(baseQty * getCostPerBaseUnit(ing));
+          if (voidStockAction === 'RETURN_TO_STOCK') {
+            nextItems[ingId] = {
+              ...ing,
+              currentStock: Math.round((ing.currentStock + baseQty) * 1000) / 1000,
+              updatedAt: now,
+            };
+          }
+          newLogs.push({
+            id: generateShortId('STK'),
+            date: voidTodayKey,
+            inventoryItemId: ingId,
+            itemName: ing.name,
+            type: voidStockAction === 'RETURN_TO_STOCK' ? 'VOID_RETURN' : 'WASTAGE',
+            deltaBaseUnits: voidStockAction === 'RETURN_TO_STOCK' ? baseQty : -baseQty,
+            unitLabel: formatSignedStockDelta(
+              voidStockAction === 'RETURN_TO_STOCK' ? baseQty : -baseQty,
+              ing.displayUnit,
+              ing.baseUnit
+            ),
+            totalCostInr: costInr > 0 ? costInr : undefined,
+            note: `Void ${targetItem.quantity}× ${targetItem.name} (${formatBillNumber(bill)}): ${reason.trim()}`,
+            recordedBy,
+            createdAt: now,
+          });
+        }
+        if (voidStockAction === 'RETURN_TO_STOCK') {
+          store.cafeInventory = {
+            ...store.cafeInventory,
+            items: nextItems,
+            updatedAt: now,
+          };
+          extraWrites += 1;
+        }
+        store.stockLogs = [...newLogs, ...(store.stockLogs || [])];
+        extraWrites += newLogs.length;
+      }
+    }
+
     writeLocalStore(store);
-    trackWrites(3);
+    trackWrites(3 + extraWrites);
     return;
   }
 
@@ -2827,8 +3323,66 @@ export async function voidBillItemAtomic(
     },
     { merge: true }
   );
+
+  let extraWrites = 0;
+  if (voidStockAction !== 'NONE') {
+    const invSnap = await getDoc(tenantInventoryDocRef(db));
+    trackReads(1);
+    if (invSnap.exists()) {
+      const invDoc = invSnap.data() as CafeInventoryDoc;
+      const deltas = resolveOrderLineRecipeDeltas(
+        {
+          menu_item_id: targetItem.menu_item_id,
+          quantity: targetItem.quantity,
+          modifiers: targetItem.modifiers,
+        },
+        invDoc
+      );
+      const entries = Object.entries(deltas).filter(([, q]) => q > 0);
+      if (entries.length > 0) {
+        const invPatch: Record<string, unknown> = { updatedAt: now };
+        let hasStockReturn = false;
+
+        for (const [ingId, baseQty] of entries) {
+          const ing = invDoc.items?.[ingId];
+          if (!ing) continue;
+          const costInr = roundMoney(baseQty * getCostPerBaseUnit(ing));
+          if (voidStockAction === 'RETURN_TO_STOCK') {
+            invPatch[`items.${ingId}.currentStock`] = increment(baseQty);
+            invPatch[`items.${ingId}.updatedAt`] = now;
+            hasStockReturn = true;
+          }
+          const logDoc: StockLogDoc = {
+            id: generateShortId('STK'),
+            date: voidTodayKey,
+            inventoryItemId: ingId,
+            itemName: ing.name,
+            type: voidStockAction === 'RETURN_TO_STOCK' ? 'VOID_RETURN' : 'WASTAGE',
+            deltaBaseUnits: voidStockAction === 'RETURN_TO_STOCK' ? baseQty : -baseQty,
+            unitLabel: formatSignedStockDelta(
+              voidStockAction === 'RETURN_TO_STOCK' ? baseQty : -baseQty,
+              ing.displayUnit,
+              ing.baseUnit
+            ),
+            ...(costInr > 0 ? { totalCostInr: costInr } : {}),
+            note: `Void ${targetItem.quantity}× ${targetItem.name} (${formatBillNumber(bill)}): ${reason.trim()}`,
+            recordedBy,
+            createdAt: now,
+          };
+          batch.set(tenantDocRef(db, 'stockLogs', logDoc.id), sanitizeForFirestore(logDoc));
+          extraWrites += 1;
+        }
+
+        if (hasStockReturn) {
+          batch.update(tenantInventoryDocRef(db), invPatch);
+          extraWrites += 1;
+        }
+      }
+    }
+  }
+
   await batch.commit();
-  trackWrites(3);
+  trackWrites(3 + extraWrites);
 }
 
 /**
@@ -2926,6 +3480,7 @@ export async function approvePendingTakeawayAtomic(bill: Bill): Promise<KOT[]> {
       items: kotItems,
       status: 'PENDING',
       bill_paid_early: false,
+      inventory_deducted: false,
       created_at: now,
       finished_at: null,
     });
@@ -2947,6 +3502,18 @@ export async function approvePendingTakeawayAtomic(bill: Bill): Promise<KOT[]> {
     store.kots.push(...createdKots);
     writeLocalStore(store);
     trackWrites(1 + createdKots.length);
+
+    if (createdKots.length > 0) {
+      try {
+        await deductInventoryForKotsIdempotent({
+          kotIds: createdKots.map((k) => k.kot_id),
+          includeTakeawayPackaging: true,
+          sourceLabel: 'Online Takeaway Approved',
+        });
+      } catch (err) {
+        console.warn('[BrewOS] Approved takeaway deduction skipped:', err);
+      }
+    }
     return createdKots;
   }
 
@@ -2958,6 +3525,18 @@ export async function approvePendingTakeawayAtomic(bill: Bill): Promise<KOT[]> {
   }
   await batch.commit();
   trackWrites(1 + createdKots.length);
+
+  if (createdKots.length > 0) {
+    try {
+      await deductInventoryForKotsIdempotent({
+        kotIds: createdKots.map((k) => k.kot_id),
+        includeTakeawayPackaging: true,
+        sourceLabel: 'Online Takeaway Approved',
+      });
+    } catch (err) {
+      console.warn('[BrewOS] Approved takeaway deduction skipped:', err);
+    }
+  }
   return createdKots;
 }
 
@@ -3297,3 +3876,1276 @@ export async function deleteExpenseAtomic(expense: ExpenseDoc): Promise<void> {
   await batch.commit();
   trackWrites(2);
 }
+
+// ============================================================================
+// Sprint A: Staff-Only Single-Doc Inventory, Auto-86, Idempotent Deduction & Stock Logs
+// (ZERO Customer Reads — NEVER subscribed in Customer Portal)
+// ============================================================================
+
+const auto86Listeners = new Set<(ev: Auto86AlertEvent) => void>();
+
+export function subscribeAuto86Alerts(
+  cb: (ev: Auto86AlertEvent) => void
+): () => void {
+  auto86Listeners.add(cb);
+  return () => {
+    auto86Listeners.delete(cb);
+  };
+}
+
+function emitAuto86Alert(ev: Auto86AlertEvent) {
+  auto86Listeners.forEach((cb) => cb(ev));
+}
+
+function normalizeInventoryDoc(raw: unknown): CafeInventoryDoc {
+  if (!raw || typeof raw !== 'object') return createEmptyInventoryDoc();
+  const docObj = raw as Partial<CafeInventoryDoc>;
+  return {
+    items:
+      docObj.items && typeof docObj.items === 'object' ? docObj.items : {},
+    recipes:
+      docObj.recipes && typeof docObj.recipes === 'object' ? docObj.recipes : {},
+    takeawayPackagingRecipe: Array.isArray(docObj.takeawayPackagingRecipe)
+      ? docObj.takeawayPackagingRecipe
+      : [],
+    updatedAt:
+      typeof docObj.updatedAt === 'number' ? docObj.updatedAt : Date.now(),
+  };
+}
+
+/**
+ * Staff-Only Single-Document Inventory Listener (`cafes/default_cafe_inventory`):
+ * Subscribed ONLY inside authenticated Admin & Order KDS portals (1 read on load).
+ */
+export function subscribeCafeInventoryDoc(
+  onData: (inventory: CafeInventoryDoc) => void
+): Unsubscribe {
+  if (!isEffectiveFirebaseLive()) {
+    let lastHash = '';
+    const notify = () => {
+      if (isLocalStoreWiped()) {
+        const empty = createEmptyInventoryDoc();
+        const h = '__wiped__';
+        if (lastHash !== h) {
+          lastHash = h;
+          onData(empty);
+        }
+        return;
+      }
+      const store = readLocalStore();
+      const inv = normalizeInventoryDoc(store.cafeInventory);
+      const hash = JSON.stringify(inv);
+      if (hash !== lastHash) {
+        lastHash = hash;
+        trackReads(1);
+        onData(inv);
+      }
+    };
+    notify();
+    return subscribeLocalChannel(notify);
+  }
+
+  const db = getFirestoreDb();
+  const ref = tenantInventoryDocRef(db);
+  trackListenerDelta(1);
+  const unsub = onSnapshot(
+    ref,
+    (snap) => {
+      trackReads(1);
+      onData(
+        snap.exists()
+          ? normalizeInventoryDoc(snap.data())
+          : createEmptyInventoryDoc()
+      );
+    },
+    (err) => {
+      console.warn('[BrewOS] subscribeCafeInventoryDoc error:', err);
+      onData(createEmptyInventoryDoc());
+    }
+  );
+  return () => {
+    unsub();
+    trackListenerDelta(-1);
+  };
+}
+
+/** Checks whether a specific KOT has already had its inventory deducted (used by Void modal). */
+export async function wasKotInventoryDeductedOnce(
+  kotId: string
+): Promise<boolean> {
+  if (!kotId) return false;
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    trackReads(1);
+    const kot = store.kots.find((k) => k.kot_id === kotId);
+    return Boolean(kot?.inventory_deducted);
+  }
+  try {
+    const db = getFirestoreDb();
+    const snap = await getDoc(tenantDocRef(db, 'kots', kotId));
+    trackReads(1);
+    if (!snap.exists()) return false;
+    return Boolean((snap.data() as KOT).inventory_deducted);
+  } catch {
+    return false;
+  }
+}
+
+/** Owner: Create or update a single ingredient inside `cafes/default_cafe_inventory.items`. */
+export async function upsertInventoryItemAtomic(
+  item: Omit<InventoryItem, 'updatedAt'>
+): Promise<InventoryItem> {
+  const now = Date.now();
+  const fullItem: InventoryItem = {
+    ...item,
+    currentStock: Math.max(0, Math.round(item.currentStock * 1000) / 1000),
+    minParLevel: Math.max(0, Math.round(item.minParLevel * 1000) / 1000),
+    costPerDisplayUnit: roundMoney(Math.max(0, item.costPerDisplayUnit)),
+    updatedAt: now,
+  };
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    inv.items = { ...inv.items, [fullItem.id]: fullItem };
+    inv.updatedAt = now;
+    store.cafeInventory = inv;
+    writeLocalStore(store);
+    trackWrites(1);
+    return fullItem;
+  }
+
+  const db = getFirestoreDb();
+  const ref = tenantInventoryDocRef(db);
+  await setDoc(
+    ref,
+    sanitizeForFirestore({
+      items: { [fullItem.id]: fullItem },
+      updatedAt: now,
+    }),
+    { merge: true }
+  );
+  trackWrites(1);
+  return fullItem;
+}
+
+/** Owner: Delete an ingredient and clean up references in recipes & takeaway packaging. */
+export async function deleteInventoryItemAtomic(itemId: string): Promise<void> {
+  const now = Date.now();
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    const nextItems = { ...inv.items };
+    delete nextItems[itemId];
+
+    const nextRecipes: Record<string, DishRecipe> = {};
+    for (const [menuId, rec] of Object.entries(inv.recipes)) {
+      const cleanedIngredients = (rec.ingredients || []).filter(
+        (l) => l.inventoryItemId !== itemId
+      );
+      const cleanedOverrides: Record<string, DishRecipe['ingredients']> = {};
+      if (rec.variantOverrides) {
+        for (const [vk, lines] of Object.entries(rec.variantOverrides)) {
+          const kept = lines.filter((l) => l.inventoryItemId !== itemId);
+          if (kept.length > 0) cleanedOverrides[vk] = kept;
+        }
+      }
+      const nextDirect =
+        rec.directStockItemId === itemId ? undefined : rec.directStockItemId;
+      if (
+        nextDirect ||
+        cleanedIngredients.length > 0 ||
+        Object.keys(cleanedOverrides).length > 0
+      ) {
+        nextRecipes[menuId] = {
+          ...(nextDirect ? { directStockItemId: nextDirect, directStockQty: rec.directStockQty } : {}),
+          ingredients: cleanedIngredients,
+          ...(Object.keys(cleanedOverrides).length > 0
+            ? { variantOverrides: cleanedOverrides }
+            : {}),
+        };
+      }
+    }
+
+    const nextPkg = (inv.takeawayPackagingRecipe || []).filter(
+      (p) => p.inventoryItemId !== itemId
+    );
+
+    store.cafeInventory = {
+      items: nextItems,
+      recipes: nextRecipes,
+      takeawayPackagingRecipe: nextPkg,
+      updatedAt: now,
+    };
+    writeLocalStore(store);
+    trackWrites(1);
+    return;
+  }
+
+  const db = getFirestoreDb();
+  const ref = tenantInventoryDocRef(db);
+  const snap = await getDoc(ref);
+  trackReads(1);
+  if (!snap.exists()) return;
+  const inv = normalizeInventoryDoc(snap.data());
+  const nextItems = { ...inv.items };
+  delete nextItems[itemId];
+
+  const nextRecipes: Record<string, DishRecipe> = {};
+  for (const [menuId, rec] of Object.entries(inv.recipes)) {
+    const cleanedIngredients = (rec.ingredients || []).filter(
+      (l) => l.inventoryItemId !== itemId
+    );
+    const cleanedOverrides: Record<string, DishRecipe['ingredients']> = {};
+    if (rec.variantOverrides) {
+      for (const [vk, lines] of Object.entries(rec.variantOverrides)) {
+        const kept = lines.filter((l) => l.inventoryItemId !== itemId);
+        if (kept.length > 0) cleanedOverrides[vk] = kept;
+      }
+    }
+    const nextDirect =
+      rec.directStockItemId === itemId ? undefined : rec.directStockItemId;
+    if (
+      nextDirect ||
+      cleanedIngredients.length > 0 ||
+      Object.keys(cleanedOverrides).length > 0
+    ) {
+      nextRecipes[menuId] = {
+        ...(nextDirect ? { directStockItemId: nextDirect, directStockQty: rec.directStockQty } : {}),
+        ingredients: cleanedIngredients,
+        ...(Object.keys(cleanedOverrides).length > 0
+          ? { variantOverrides: cleanedOverrides }
+          : {}),
+      };
+    }
+  }
+  const nextPkg = (inv.takeawayPackagingRecipe || []).filter(
+    (p) => p.inventoryItemId !== itemId
+  );
+
+  await setDoc(
+    ref,
+    sanitizeForFirestore({
+      items: nextItems,
+      recipes: nextRecipes,
+      takeawayPackagingRecipe: nextPkg,
+      updatedAt: now,
+    })
+  );
+  trackWrites(1);
+}
+
+/** Owner 1-Click Starter Pack: Seeds 10 cafe essentials + sample starter recipes + takeaway packaging. */
+export async function seedStarterCafeInventoryAtomic(
+  menuItems: MenuItem[]
+): Promise<CafeInventoryDoc> {
+  const starter = buildStarterCafeInventory(menuItems);
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    store.cafeInventory = starter;
+    writeLocalStore(store);
+    trackWrites(1);
+    return starter;
+  }
+
+  const db = getFirestoreDb();
+  await setDoc(tenantInventoryDocRef(db), sanitizeForFirestore(starter));
+  trackWrites(1);
+  return starter;
+}
+
+/** Owner: Save or clear a DishRecipe for a single menu item (1 write). */
+export async function saveDishRecipeAtomic(
+  menuItemId: string,
+  recipe: DishRecipe | null
+): Promise<void> {
+  const now = Date.now();
+  const hasContent =
+    Boolean(recipe?.directStockItemId) ||
+    Boolean(recipe?.ingredients && recipe.ingredients.length > 0) ||
+    Boolean(
+      recipe?.variantOverrides &&
+        Object.values(recipe.variantOverrides).some((arr) => arr.length > 0)
+    );
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    const nextRecipes = { ...inv.recipes };
+    if (recipe && hasContent) {
+      nextRecipes[menuItemId] = recipe;
+    } else {
+      delete nextRecipes[menuItemId];
+    }
+    store.cafeInventory = { ...inv, recipes: nextRecipes, updatedAt: now };
+    writeLocalStore(store);
+    trackWrites(1);
+    return;
+  }
+
+  const db = getFirestoreDb();
+  const ref = tenantInventoryDocRef(db);
+  if (recipe && hasContent) {
+    await setDoc(
+      ref,
+      sanitizeForFirestore({
+        recipes: { [menuItemId]: recipe },
+        updatedAt: now,
+      }),
+      { merge: true }
+    );
+  } else {
+    try {
+      await updateDoc(ref, {
+        [`recipes.${menuItemId}`]: deleteField(),
+        updatedAt: now,
+      });
+    } catch {
+      // Document didn't exist yet — nothing to clear
+    }
+  }
+  trackWrites(1);
+}
+
+/** Owner: Save default takeaway packaging deductions (1 write). */
+export async function saveTakeawayPackagingRecipeAtomic(
+  lines: TakeawayPackagingLine[]
+): Promise<void> {
+  const now = Date.now();
+  const cleaned = lines.filter((l) => l.inventoryItemId && l.qty > 0);
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    store.cafeInventory = {
+      ...inv,
+      takeawayPackagingRecipe: cleaned,
+      updatedAt: now,
+    };
+    writeLocalStore(store);
+    trackWrites(1);
+    return;
+  }
+
+  const db = getFirestoreDb();
+  await setDoc(
+    tenantInventoryDocRef(db),
+    sanitizeForFirestore({
+      takeawayPackagingRecipe: cleaned,
+      updatedAt: now,
+    }),
+    { merge: true }
+  );
+  trackWrites(1);
+}
+
+/**
+ * Cashier & Owner: Record Stock-In purchase.
+ * - Updates stock & recalculates weighted-average `costPerDisplayUnit` (confirmed product rule).
+ * - Optionally records matching Petty Cash expense + dailySummaries rollup in the SAME atomic batch.
+ * - Optionally re-enables Auto-86'd menu dishes when stock returns above 0.
+ */
+export async function recordStockInAtomic(params: {
+  itemId: string;
+  qtyInUnit: number;
+  unit: InventoryDisplayUnit;
+  totalCostInr: number;
+  paymentMode: StockLogPaymentMode;
+  alsoRecordPettyCash: boolean;
+  reenableAuto86Dishes: boolean;
+  note: string;
+  recordedBy: 'Cashier' | 'Owner';
+}): Promise<{
+  log: StockLogDoc;
+  linkedExpense: ExpenseDoc | null;
+  reenabledCount: number;
+}> {
+  const now = Date.now();
+  const dateKey = getLocalDateKey(now);
+  const addedBase = toBaseUnits(Math.max(0, params.qtyInUnit), params.unit);
+  if (addedBase <= 0) {
+    throw new Error('Stock-In quantity must be greater than 0.');
+  }
+  const totalCost = roundMoney(Math.max(0, Number(params.totalCostInr) || 0));
+  const shouldLogExpense =
+    params.alsoRecordPettyCash &&
+    totalCost > 0 &&
+    (params.paymentMode === 'Cash' || params.paymentMode === 'UPI');
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    const existing = inv.items[params.itemId];
+    if (!existing) throw new Error('Ingredient not found.');
+
+    const nextStock = Math.round((existing.currentStock + addedBase) * 1000) / 1000;
+    const nextCostPerDisplayUnit = computeWeightedAvgCostPerDisplayUnit({
+      currentStockBase: existing.currentStock,
+      currentCostPerDisplayUnit: existing.costPerDisplayUnit,
+      addedBaseUnits: addedBase,
+      purchaseTotalCostInr: totalCost,
+      displayUnit: existing.displayUnit,
+    });
+
+    let linkedExpense: ExpenseDoc | null = null;
+    let writes = 2; // inventory + stockLog
+    if (shouldLogExpense) {
+      linkedExpense = {
+        id: generateShortId('EXP'),
+        date: dateKey,
+        amount: totalCost,
+        category: mapInventoryCategoryToExpenseCategory(existing.category),
+        payment_mode: params.paymentMode as ExpensePaymentMode,
+        note: `Stock-In: ${existing.name} (${formatSignedStockDelta(addedBase, existing.displayUnit, existing.baseUnit).replace(/^\+/, '')})${params.note.trim() ? ` · ${params.note.trim()}` : ''}`.slice(0, 140),
+        recorded_by: params.recordedBy,
+        created_at: now,
+      };
+      store.expenses = [linkedExpense, ...(store.expenses || [])];
+      const summary =
+        store.dailySummaries[dateKey] || createEmptyDailySummary(dateKey);
+      applyExpenseToDailySummary(summary, linkedExpense, 1);
+      store.dailySummaries[dateKey] = summary;
+      writes += 2;
+    }
+
+    const logDoc: StockLogDoc = {
+      id: generateShortId('STK'),
+      date: dateKey,
+      inventoryItemId: existing.id,
+      itemName: existing.name,
+      type: 'STOCK_IN',
+      deltaBaseUnits: addedBase,
+      unitLabel: formatSignedStockDelta(addedBase, existing.displayUnit, existing.baseUnit),
+      ...(totalCost > 0 ? { totalCostInr: totalCost } : {}),
+      paymentMode: params.paymentMode,
+      ...(linkedExpense ? { linkedExpenseId: linkedExpense.id } : {}),
+      note: params.note.trim() || 'Restock delivery',
+      recordedBy: params.recordedBy,
+      createdAt: now,
+    };
+
+    inv.items = {
+      ...inv.items,
+      [existing.id]: {
+        ...existing,
+        currentStock: nextStock,
+        costPerDisplayUnit: nextCostPerDisplayUnit,
+        updatedAt: now,
+      },
+    };
+    inv.updatedAt = now;
+    store.cafeInventory = inv;
+    store.stockLogs = [logDoc, ...(store.stockLogs || [])];
+
+    let reenabledCount = 0;
+    if (
+      params.reenableAuto86Dishes &&
+      nextStock > 0 &&
+      existing.auto86MenuItemIds.length > 0
+    ) {
+      const idSet = new Set(existing.auto86MenuItemIds);
+      const nextMenu = store.cafe.menuItems.map((m) => {
+        if (idSet.has(m.id) && !m.inStock) {
+          reenabledCount += 1;
+          return { ...m, inStock: true };
+        }
+        return m;
+      });
+      if (reenabledCount > 0) {
+        store.cafe = { ...store.cafe, menuItems: nextMenu, updated_at: now };
+        writes += 1;
+      }
+    }
+
+    writeLocalStore(store);
+    trackWrites(writes);
+    return { log: logDoc, linkedExpense, reenabledCount };
+  }
+
+  const db = getFirestoreDb();
+  const invRef = tenantInventoryDocRef(db);
+  const invSnap = await getDoc(invRef);
+  trackReads(1);
+  if (!invSnap.exists()) throw new Error('Inventory not initialized.');
+  const inv = normalizeInventoryDoc(invSnap.data());
+  const existing = inv.items[params.itemId];
+  if (!existing) throw new Error('Ingredient not found.');
+
+  const nextStock = Math.round((existing.currentStock + addedBase) * 1000) / 1000;
+  const nextCostPerDisplayUnit = computeWeightedAvgCostPerDisplayUnit({
+    currentStockBase: existing.currentStock,
+    currentCostPerDisplayUnit: existing.costPerDisplayUnit,
+    addedBaseUnits: addedBase,
+    purchaseTotalCostInr: totalCost,
+    displayUnit: existing.displayUnit,
+  });
+
+  let linkedExpense: ExpenseDoc | null = null;
+  if (shouldLogExpense) {
+    linkedExpense = {
+      id: generateShortId('EXP'),
+      date: dateKey,
+      amount: totalCost,
+      category: mapInventoryCategoryToExpenseCategory(existing.category),
+      payment_mode: params.paymentMode as ExpensePaymentMode,
+      note: `Stock-In: ${existing.name} (${formatSignedStockDelta(addedBase, existing.displayUnit, existing.baseUnit).replace(/^\+/, '')})${params.note.trim() ? ` · ${params.note.trim()}` : ''}`.slice(0, 140),
+      recorded_by: params.recordedBy,
+      created_at: now,
+    };
+  }
+
+  const logDoc: StockLogDoc = {
+    id: generateShortId('STK'),
+    date: dateKey,
+    inventoryItemId: existing.id,
+    itemName: existing.name,
+    type: 'STOCK_IN',
+    deltaBaseUnits: addedBase,
+    unitLabel: formatSignedStockDelta(addedBase, existing.displayUnit, existing.baseUnit),
+    ...(totalCost > 0 ? { totalCostInr: totalCost } : {}),
+    paymentMode: params.paymentMode,
+    ...(linkedExpense ? { linkedExpenseId: linkedExpense.id } : {}),
+    note: params.note.trim() || 'Restock delivery',
+    recordedBy: params.recordedBy,
+    createdAt: now,
+  };
+
+  let reenabledCount = 0;
+  let nextMenuItems: MenuItem[] | null = null;
+  if (
+    params.reenableAuto86Dishes &&
+    nextStock > 0 &&
+    existing.auto86MenuItemIds.length > 0
+  ) {
+    const cafeSnap = await getDoc(tenantCafeDocRef(db));
+    trackReads(1);
+    if (cafeSnap.exists()) {
+      const cafeData = cafeSnap.data() as CafeDoc;
+      const idSet = new Set(existing.auto86MenuItemIds);
+      nextMenuItems = cafeData.menuItems.map((m) => {
+        if (idSet.has(m.id) && !m.inStock) {
+          reenabledCount += 1;
+          return { ...m, inStock: true };
+        }
+        return m;
+      });
+    }
+  }
+
+  const batch = writeBatch(db);
+  batch.update(invRef, {
+    [`items.${existing.id}.currentStock`]: nextStock,
+    [`items.${existing.id}.costPerDisplayUnit`]: nextCostPerDisplayUnit,
+    [`items.${existing.id}.updatedAt`]: now,
+    updatedAt: now,
+  });
+  batch.set(tenantDocRef(db, 'stockLogs', logDoc.id), sanitizeForFirestore(logDoc));
+  let writes = 2;
+
+  if (linkedExpense) {
+    batch.set(
+      tenantDocRef(db, 'expenses', linkedExpense.id),
+      sanitizeForFirestore(linkedExpense)
+    );
+    batch.set(
+      tenantDocRef(db, 'dailySummaries', dateKey),
+      {
+        date: dateKey,
+        dayOfWeek: getDayOfWeekFromDateKey(dateKey),
+        ...(linkedExpense.payment_mode === 'Cash'
+          ? { cashExpensesTotal: increment(totalCost) }
+          : { otherExpensesTotal: increment(totalCost) }),
+        expensesCount: increment(1),
+        updated_at: now,
+      },
+      { merge: true }
+    );
+    writes += 2;
+  }
+
+  if (reenabledCount > 0 && nextMenuItems) {
+    batch.update(tenantCafeDocRef(db), {
+      menuItems: sanitizeForFirestore(nextMenuItems),
+      updated_at: now,
+    });
+    writes += 1;
+  }
+
+  await batch.commit();
+  trackWrites(writes);
+  return { log: logDoc, linkedExpense, reenabledCount };
+}
+
+/** Cashier & Owner: Record Wastage (clamps stock at 0, triggers Auto-86 if enabled). */
+export async function recordStockWastageAtomic(params: {
+  itemId: string;
+  qtyInUnit: number;
+  unit: InventoryDisplayUnit;
+  reason: string;
+  note?: string;
+  recordedBy: 'Cashier' | 'Owner';
+}): Promise<{ log: StockLogDoc; auto86Event: Auto86AlertEvent | null }> {
+  const now = Date.now();
+  const dateKey = getLocalDateKey(now);
+  const wasteBase = toBaseUnits(Math.max(0, params.qtyInUnit), params.unit);
+  if (wasteBase <= 0) {
+    throw new Error('Wastage quantity must be greater than 0.');
+  }
+  const combinedNote = params.note?.trim()
+    ? `${params.reason} — ${params.note.trim()}`
+    : params.reason;
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    const existing = inv.items[params.itemId];
+    if (!existing) throw new Error('Ingredient not found.');
+
+    const nextStock = Math.max(
+      0,
+      Math.round((existing.currentStock - wasteBase) * 1000) / 1000
+    );
+    const costInr = roundMoney(wasteBase * getCostPerBaseUnit(existing));
+
+    const logDoc: StockLogDoc = {
+      id: generateShortId('STK'),
+      date: dateKey,
+      inventoryItemId: existing.id,
+      itemName: existing.name,
+      type: 'WASTAGE',
+      deltaBaseUnits: -wasteBase,
+      unitLabel: formatSignedStockDelta(-wasteBase, existing.displayUnit, existing.baseUnit),
+      ...(costInr > 0 ? { totalCostInr: costInr } : {}),
+      note: combinedNote,
+      recordedBy: params.recordedBy,
+      createdAt: now,
+    };
+
+    inv.items = {
+      ...inv.items,
+      [existing.id]: { ...existing, currentStock: nextStock, updatedAt: now },
+    };
+    inv.updatedAt = now;
+    store.cafeInventory = inv;
+    store.stockLogs = [logDoc, ...(store.stockLogs || [])];
+
+    let auto86Event: Auto86AlertEvent | null = null;
+    let writes = 2;
+    if (
+      nextStock <= 0 &&
+      existing.auto86Enabled &&
+      existing.auto86MenuItemIds.length > 0
+    ) {
+      const idSet = new Set(existing.auto86MenuItemIds);
+      const disabledIds: string[] = [];
+      const disabledNames: string[] = [];
+      const nextMenu = store.cafe.menuItems.map((m) => {
+        if (idSet.has(m.id) && m.inStock) {
+          disabledIds.push(m.id);
+          disabledNames.push(m.name);
+          return { ...m, inStock: false };
+        }
+        return m;
+      });
+      if (disabledIds.length > 0) {
+        store.cafe = { ...store.cafe, menuItems: nextMenu, updated_at: now };
+        writes += 1;
+        auto86Event = {
+          id: generateShortId('A86'),
+          triggeredAt: now,
+          ingredientNames: [existing.name],
+          disabledMenuItemIds: disabledIds,
+          disabledMenuItemNames: disabledNames,
+          sourceLabel: 'Wastage Entry',
+        };
+      }
+    }
+
+    writeLocalStore(store);
+    trackWrites(writes);
+    if (auto86Event) emitAuto86Alert(auto86Event);
+    return { log: logDoc, auto86Event };
+  }
+
+  const db = getFirestoreDb();
+  const invRef = tenantInventoryDocRef(db);
+  const invSnap = await getDoc(invRef);
+  trackReads(1);
+  if (!invSnap.exists()) throw new Error('Inventory not initialized.');
+  const inv = normalizeInventoryDoc(invSnap.data());
+  const existing = inv.items[params.itemId];
+  if (!existing) throw new Error('Ingredient not found.');
+
+  const nextStock = Math.max(
+    0,
+    Math.round((existing.currentStock - wasteBase) * 1000) / 1000
+  );
+  const costInr = roundMoney(wasteBase * getCostPerBaseUnit(existing));
+
+  const logDoc: StockLogDoc = {
+    id: generateShortId('STK'),
+    date: dateKey,
+    inventoryItemId: existing.id,
+    itemName: existing.name,
+    type: 'WASTAGE',
+    deltaBaseUnits: -wasteBase,
+    unitLabel: formatSignedStockDelta(-wasteBase, existing.displayUnit, existing.baseUnit),
+    ...(costInr > 0 ? { totalCostInr: costInr } : {}),
+    note: combinedNote,
+    recordedBy: params.recordedBy,
+    createdAt: now,
+  };
+
+  let auto86Event: Auto86AlertEvent | null = null;
+  let nextMenuItems: MenuItem[] | null = null;
+  if (
+    nextStock <= 0 &&
+    existing.auto86Enabled &&
+    existing.auto86MenuItemIds.length > 0
+  ) {
+    const cafeSnap = await getDoc(tenantCafeDocRef(db));
+    trackReads(1);
+    if (cafeSnap.exists()) {
+      const cafeData = cafeSnap.data() as CafeDoc;
+      const idSet = new Set(existing.auto86MenuItemIds);
+      const disabledIds: string[] = [];
+      const disabledNames: string[] = [];
+      nextMenuItems = cafeData.menuItems.map((m) => {
+        if (idSet.has(m.id) && m.inStock) {
+          disabledIds.push(m.id);
+          disabledNames.push(m.name);
+          return { ...m, inStock: false };
+        }
+        return m;
+      });
+      if (disabledIds.length > 0) {
+        auto86Event = {
+          id: generateShortId('A86'),
+          triggeredAt: now,
+          ingredientNames: [existing.name],
+          disabledMenuItemIds: disabledIds,
+          disabledMenuItemNames: disabledNames,
+          sourceLabel: 'Wastage Entry',
+        };
+      }
+    }
+  }
+
+  const batch = writeBatch(db);
+  batch.update(invRef, {
+    [`items.${existing.id}.currentStock`]: nextStock,
+    [`items.${existing.id}.updatedAt`]: now,
+    updatedAt: now,
+  });
+  batch.set(tenantDocRef(db, 'stockLogs', logDoc.id), sanitizeForFirestore(logDoc));
+  let writes = 2;
+  if (auto86Event && nextMenuItems) {
+    batch.update(tenantCafeDocRef(db), {
+      menuItems: sanitizeForFirestore(nextMenuItems),
+      updated_at: now,
+    });
+    writes += 1;
+  }
+  await batch.commit();
+  trackWrites(writes);
+  if (auto86Event) emitAuto86Alert(auto86Event);
+  return { log: logDoc, auto86Event };
+}
+
+/** Owner Only: Physical Audit Count reconciliation (`AUDIT_ADJUST`). */
+export async function recordStockAuditAtomic(params: {
+  itemId: string;
+  countedQtyInUnit: number;
+  unit: InventoryDisplayUnit;
+  note?: string;
+}): Promise<{
+  log: StockLogDoc;
+  varianceBaseUnits: number;
+  auto86Event: Auto86AlertEvent | null;
+}> {
+  const now = Date.now();
+  const dateKey = getLocalDateKey(now);
+  const countedBase = Math.max(
+    0,
+    toBaseUnits(Math.max(0, params.countedQtyInUnit), params.unit)
+  );
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    const existing = inv.items[params.itemId];
+    if (!existing) throw new Error('Ingredient not found.');
+
+    const varianceBase =
+      Math.round((countedBase - existing.currentStock) * 1000) / 1000;
+    const costInr = roundMoney(Math.abs(varianceBase) * getCostPerBaseUnit(existing));
+
+    const logDoc: StockLogDoc = {
+      id: generateShortId('STK'),
+      date: dateKey,
+      inventoryItemId: existing.id,
+      itemName: existing.name,
+      type: 'AUDIT_ADJUST',
+      deltaBaseUnits: varianceBase,
+      unitLabel: formatSignedStockDelta(varianceBase, existing.displayUnit, existing.baseUnit),
+      ...(costInr > 0 ? { totalCostInr: costInr } : {}),
+      note: params.note?.trim() || 'Physical stock count adjustment',
+      recordedBy: 'Owner',
+      createdAt: now,
+    };
+
+    inv.items = {
+      ...inv.items,
+      [existing.id]: { ...existing, currentStock: countedBase, updatedAt: now },
+    };
+    inv.updatedAt = now;
+    store.cafeInventory = inv;
+    store.stockLogs = [logDoc, ...(store.stockLogs || [])];
+
+    let auto86Event: Auto86AlertEvent | null = null;
+    let writes = 2;
+    if (
+      countedBase <= 0 &&
+      existing.auto86Enabled &&
+      existing.auto86MenuItemIds.length > 0
+    ) {
+      const idSet = new Set(existing.auto86MenuItemIds);
+      const disabledIds: string[] = [];
+      const disabledNames: string[] = [];
+      const nextMenu = store.cafe.menuItems.map((m) => {
+        if (idSet.has(m.id) && m.inStock) {
+          disabledIds.push(m.id);
+          disabledNames.push(m.name);
+          return { ...m, inStock: false };
+        }
+        return m;
+      });
+      if (disabledIds.length > 0) {
+        store.cafe = { ...store.cafe, menuItems: nextMenu, updated_at: now };
+        writes += 1;
+        auto86Event = {
+          id: generateShortId('A86'),
+          triggeredAt: now,
+          ingredientNames: [existing.name],
+          disabledMenuItemIds: disabledIds,
+          disabledMenuItemNames: disabledNames,
+          sourceLabel: 'Physical Audit Count',
+        };
+      }
+    }
+
+    writeLocalStore(store);
+    trackWrites(writes);
+    if (auto86Event) emitAuto86Alert(auto86Event);
+    return { log: logDoc, varianceBaseUnits: varianceBase, auto86Event };
+  }
+
+  const db = getFirestoreDb();
+  const invRef = tenantInventoryDocRef(db);
+  const invSnap = await getDoc(invRef);
+  trackReads(1);
+  if (!invSnap.exists()) throw new Error('Inventory not initialized.');
+  const inv = normalizeInventoryDoc(invSnap.data());
+  const existing = inv.items[params.itemId];
+  if (!existing) throw new Error('Ingredient not found.');
+
+  const varianceBase =
+    Math.round((countedBase - existing.currentStock) * 1000) / 1000;
+  const costInr = roundMoney(Math.abs(varianceBase) * getCostPerBaseUnit(existing));
+
+  const logDoc: StockLogDoc = {
+    id: generateShortId('STK'),
+    date: dateKey,
+    inventoryItemId: existing.id,
+    itemName: existing.name,
+    type: 'AUDIT_ADJUST',
+    deltaBaseUnits: varianceBase,
+    unitLabel: formatSignedStockDelta(varianceBase, existing.displayUnit, existing.baseUnit),
+    ...(costInr > 0 ? { totalCostInr: costInr } : {}),
+    note: params.note?.trim() || 'Physical stock count adjustment',
+    recordedBy: 'Owner',
+    createdAt: now,
+  };
+
+  let auto86Event: Auto86AlertEvent | null = null;
+  let nextMenuItems: MenuItem[] | null = null;
+  if (
+    countedBase <= 0 &&
+    existing.auto86Enabled &&
+    existing.auto86MenuItemIds.length > 0
+  ) {
+    const cafeSnap = await getDoc(tenantCafeDocRef(db));
+    trackReads(1);
+    if (cafeSnap.exists()) {
+      const cafeData = cafeSnap.data() as CafeDoc;
+      const idSet = new Set(existing.auto86MenuItemIds);
+      const disabledIds: string[] = [];
+      const disabledNames: string[] = [];
+      nextMenuItems = cafeData.menuItems.map((m) => {
+        if (idSet.has(m.id) && m.inStock) {
+          disabledIds.push(m.id);
+          disabledNames.push(m.name);
+          return { ...m, inStock: false };
+        }
+        return m;
+      });
+      if (disabledIds.length > 0) {
+        auto86Event = {
+          id: generateShortId('A86'),
+          triggeredAt: now,
+          ingredientNames: [existing.name],
+          disabledMenuItemIds: disabledIds,
+          disabledMenuItemNames: disabledNames,
+          sourceLabel: 'Physical Audit Count',
+        };
+      }
+    }
+  }
+
+  const batch = writeBatch(db);
+  batch.update(invRef, {
+    [`items.${existing.id}.currentStock`]: countedBase,
+    [`items.${existing.id}.updatedAt`]: now,
+    updatedAt: now,
+  });
+  batch.set(tenantDocRef(db, 'stockLogs', logDoc.id), sanitizeForFirestore(logDoc));
+  let writes = 2;
+  if (auto86Event && nextMenuItems) {
+    batch.update(tenantCafeDocRef(db), {
+      menuItems: sanitizeForFirestore(nextMenuItems),
+      updated_at: now,
+    });
+    writes += 1;
+  }
+  await batch.commit();
+  trackWrites(writes);
+  if (auto86Event) emitAuto86Alert(auto86Event);
+  return { log: logDoc, varianceBaseUnits: varianceBase, auto86Event };
+}
+
+/**
+ * Staff-Triggered Idempotent KOT Deduction + Zero-Clamp + Auto-86 Transaction.
+ * - Guarded by `!kot.inventory_deducted` inside a Firestore transaction (prevents double-deduction).
+ * - Clamps `currentStock` at `0` (confirmed rule).
+ * - Automatically flips `inStock: false` on `cafes/default_cafe` for linked Auto-86 dishes.
+ * - Executes in 1 single `cafes/default_cafe_inventory` write per order batch.
+ */
+export async function deductInventoryForKotsIdempotent(params: {
+  kotIds: string[];
+  includeTakeawayPackaging?: boolean;
+  sourceLabel: string;
+}): Promise<{ deductedKotCount: number; auto86Event: Auto86AlertEvent | null }> {
+  const uniqueKotIds = Array.from(new Set(params.kotIds.filter(Boolean)));
+  if (uniqueKotIds.length === 0) {
+    return { deductedKotCount: 0, auto86Event: null };
+  }
+  const now = Date.now();
+
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const inv = normalizeInventoryDoc(store.cafeInventory);
+    const hasTrackedItems = Object.keys(inv.items).length > 0;
+
+    const targetKots = store.kots.filter(
+      (k) => uniqueKotIds.includes(k.kot_id) && !k.inventory_deducted
+    );
+    if (targetKots.length === 0) {
+      return { deductedKotCount: 0, auto86Event: null };
+    }
+
+    let combinedDeltas: Record<string, number> = {};
+    if (hasTrackedItems) {
+      let packagingApplied = false;
+      for (const kot of targetKots) {
+        const isPackagedOrder =
+          kot.order_type === 'TAKEAWAY' || isAggregatorChannel(kot.channel);
+        const applyPkg =
+          Boolean(params.includeTakeawayPackaging) &&
+          !packagingApplied &&
+          isPackagedOrder &&
+          !kot.is_addon &&
+          !kot.skip_packaging_deduction;
+        if (applyPkg) packagingApplied = true;
+        const kotDeltas = computeKotInventoryDeltas(
+          kot.items,
+          kot.order_type,
+          inv,
+          applyPkg,
+          kot.channel
+        );
+        for (const [ingId, delta] of Object.entries(kotDeltas)) {
+          combinedDeltas[ingId] =
+            Math.round(((combinedDeltas[ingId] || 0) + delta) * 1000) / 1000;
+        }
+      }
+    }
+
+    const impactedIds = Object.keys(combinedDeltas).filter(
+      (id) => combinedDeltas[id] > 0 && inv.items[id]
+    );
+
+    const nextItems = { ...inv.items };
+    const auto86MenuIdSet = new Set<string>();
+    const auto86IngredientNames: string[] = [];
+
+    for (const ingId of impactedIds) {
+      const ing = nextItems[ingId];
+      const nextStock = Math.max(
+        0,
+        Math.round((ing.currentStock - combinedDeltas[ingId]) * 1000) / 1000
+      );
+      nextItems[ingId] = { ...ing, currentStock: nextStock, updatedAt: now };
+      if (
+        nextStock <= 0 &&
+        ing.auto86Enabled &&
+        Array.isArray(ing.auto86MenuItemIds) &&
+        ing.auto86MenuItemIds.length > 0
+      ) {
+        auto86IngredientNames.push(ing.name);
+        ing.auto86MenuItemIds.forEach((mId) => auto86MenuIdSet.add(mId));
+      }
+    }
+
+    const processedSet = new Set(targetKots.map((k) => k.kot_id));
+    store.kots = store.kots.map((k) =>
+      processedSet.has(k.kot_id) ? { ...k, inventory_deducted: true } : k
+    );
+
+    let writes = targetKots.length;
+    if (impactedIds.length > 0) {
+      store.cafeInventory = { ...inv, items: nextItems, updatedAt: now };
+      writes += 1;
+    }
+
+    let auto86Event: Auto86AlertEvent | null = null;
+    if (auto86MenuIdSet.size > 0) {
+      const disabledIds: string[] = [];
+      const disabledNames: string[] = [];
+      const nextMenu = store.cafe.menuItems.map((m) => {
+        if (auto86MenuIdSet.has(m.id) && m.inStock) {
+          disabledIds.push(m.id);
+          disabledNames.push(m.name);
+          return { ...m, inStock: false };
+        }
+        return m;
+      });
+      if (disabledIds.length > 0) {
+        store.cafe = { ...store.cafe, menuItems: nextMenu, updated_at: now };
+        writes += 1;
+        auto86Event = {
+          id: generateShortId('A86'),
+          triggeredAt: now,
+          ingredientNames: auto86IngredientNames,
+          disabledMenuItemIds: disabledIds,
+          disabledMenuItemNames: disabledNames,
+          sourceLabel: params.sourceLabel,
+        };
+      }
+    }
+
+    writeLocalStore(store);
+    trackWrites(writes);
+    if (auto86Event) emitAuto86Alert(auto86Event);
+    return { deductedKotCount: targetKots.length, auto86Event };
+  }
+
+  const db = getFirestoreDb();
+  const invRef = tenantInventoryDocRef(db);
+  const cafeRef = tenantCafeDocRef(db);
+
+  let deductedKotCount = 0;
+  let auto86Event: Auto86AlertEvent | null = null;
+  let txReads = 0;
+  let txWrites = 0;
+
+  await runTransaction(db, async (tx) => {
+    // 1. ALL READS FIRST (Firestore transaction invariant)
+    const invSnap = await tx.get(invRef);
+    txReads += 1;
+    const kotRefs = uniqueKotIds.map((id) => tenantDocRef(db, 'kots', id));
+    const kotSnaps = await Promise.all(kotRefs.map((ref) => tx.get(ref)));
+    txReads += kotSnaps.length;
+
+    const undeductedEntries: Array<{
+      ref: ReturnType<typeof tenantDocRef>;
+      kot: KOT;
+    }> = [];
+    for (let i = 0; i < kotSnaps.length; i += 1) {
+      const snap = kotSnaps[i];
+      if (!snap.exists()) continue;
+      const kot = snap.data() as KOT;
+      if (!kot.inventory_deducted) {
+        undeductedEntries.push({ ref: kotRefs[i], kot });
+      }
+    }
+
+    if (undeductedEntries.length === 0) {
+      deductedKotCount = 0;
+      auto86Event = null;
+      return;
+    }
+
+    const inv = invSnap.exists()
+      ? normalizeInventoryDoc(invSnap.data())
+      : createEmptyInventoryDoc();
+    const hasTrackedItems = Object.keys(inv.items).length > 0;
+
+    const combinedDeltas: Record<string, number> = {};
+    if (hasTrackedItems) {
+      let packagingApplied = false;
+      for (const { kot } of undeductedEntries) {
+        const isPackagedOrder =
+          kot.order_type === 'TAKEAWAY' || isAggregatorChannel(kot.channel);
+        const applyPkg =
+          Boolean(params.includeTakeawayPackaging) &&
+          !packagingApplied &&
+          isPackagedOrder &&
+          !kot.is_addon &&
+          !kot.skip_packaging_deduction;
+        if (applyPkg) packagingApplied = true;
+        const kotDeltas = computeKotInventoryDeltas(
+          kot.items,
+          kot.order_type,
+          inv,
+          applyPkg,
+          kot.channel
+        );
+        for (const [ingId, delta] of Object.entries(kotDeltas)) {
+          combinedDeltas[ingId] =
+            Math.round(((combinedDeltas[ingId] || 0) + delta) * 1000) / 1000;
+        }
+      }
+    }
+
+    const impactedIds = Object.keys(combinedDeltas).filter(
+      (id) => combinedDeltas[id] > 0 && inv.items[id]
+    );
+
+    const invPatch: Record<string, unknown> = { updatedAt: now };
+    const auto86MenuIdSet = new Set<string>();
+    const auto86IngredientNames: string[] = [];
+
+    for (const ingId of impactedIds) {
+      const ing = inv.items[ingId];
+      const nextStock = Math.max(
+        0,
+        Math.round((ing.currentStock - combinedDeltas[ingId]) * 1000) / 1000
+      );
+      invPatch[`items.${ingId}.currentStock`] = nextStock;
+      invPatch[`items.${ingId}.updatedAt`] = now;
+
+      if (
+        nextStock <= 0 &&
+        ing.auto86Enabled &&
+        Array.isArray(ing.auto86MenuItemIds) &&
+        ing.auto86MenuItemIds.length > 0
+      ) {
+        auto86IngredientNames.push(ing.name);
+        ing.auto86MenuItemIds.forEach((mId) => auto86MenuIdSet.add(mId));
+      }
+    }
+
+    let nextMenuItems: MenuItem[] | null = null;
+    let disabledIds: string[] = [];
+    let disabledNames: string[] = [];
+
+    if (auto86MenuIdSet.size > 0) {
+      const cafeSnap = await tx.get(cafeRef);
+      txReads += 1;
+      if (cafeSnap.exists()) {
+        const cafeData = cafeSnap.data() as CafeDoc;
+        nextMenuItems = cafeData.menuItems.map((m) => {
+          if (auto86MenuIdSet.has(m.id) && m.inStock) {
+            disabledIds.push(m.id);
+            disabledNames.push(m.name);
+            return { ...m, inStock: false };
+          }
+          return m;
+        });
+      }
+    }
+
+    // 2. ALL WRITES AFTER READS
+    for (const { ref } of undeductedEntries) {
+      tx.update(ref, { inventory_deducted: true });
+      txWrites += 1;
+    }
+
+    if (impactedIds.length > 0 && invSnap.exists()) {
+      tx.update(invRef, invPatch);
+      txWrites += 1;
+    }
+
+    if (disabledIds.length > 0 && nextMenuItems) {
+      tx.update(cafeRef, {
+        menuItems: sanitizeForFirestore(nextMenuItems),
+        updated_at: now,
+      });
+      txWrites += 1;
+      auto86Event = {
+        id: generateShortId('A86'),
+        triggeredAt: now,
+        ingredientNames: auto86IngredientNames,
+        disabledMenuItemIds: disabledIds,
+        disabledMenuItemNames: disabledNames,
+        sourceLabel: params.sourceLabel,
+      };
+    } else {
+      auto86Event = null;
+    }
+
+    deductedKotCount = undeductedEntries.length;
+  });
+
+  trackReads(txReads);
+  trackWrites(txWrites);
+  if (auto86Event) emitAuto86Alert(auto86Event);
+  return { deductedKotCount, auto86Event };
+}
+
+/** On-Demand Paginated Stock History (ZERO onSnapshot, single-field orderBy). */
+export async function fetchStockLogsPage(
+  pageSize = 50,
+  cursor: QueryDocumentSnapshot<DocumentData> | number | null = null
+): Promise<PaginatedResult<StockLogDoc>> {
+  if (!isEffectiveFirebaseLive()) {
+    const store = readLocalStore();
+    const sorted = [...(store.stockLogs || [])].sort(
+      (a, b) => b.createdAt - a.createdAt
+    );
+    const offset = typeof cursor === 'number' ? cursor : 0;
+    const slice = sorted.slice(offset, offset + pageSize);
+    trackReads(Math.max(1, slice.length));
+    return {
+      items: slice,
+      hasMore: offset + pageSize < sorted.length,
+      cursor: offset + slice.length,
+    };
+  }
+
+  const db = getFirestoreDb();
+  const baseQuery =
+    cursor && typeof cursor !== 'number'
+      ? query(
+          tenantColRef(db, 'stockLogs'),
+          orderBy('createdAt', 'desc'),
+          startAfter(cursor),
+          limit(pageSize)
+        )
+      : query(
+          tenantColRef(db, 'stockLogs'),
+          orderBy('createdAt', 'desc'),
+          limit(pageSize)
+        );
+  const snap = await getDocs(baseQuery);
+  trackReads(Math.max(1, snap.size));
+  const items = snap.docs.map((d) => d.data() as StockLogDoc);
+  return {
+    items,
+    hasMore: snap.docs.length === pageSize,
+    cursor: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+  };
+}
+

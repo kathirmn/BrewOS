@@ -1,8 +1,11 @@
 import { AuditLog, Bill, CafeSettings, ExpenseDoc } from '../types/brewos';
 import {
+  computeAggregatorPayout,
   formatINR,
   getLocalDateKey,
   getNormalizedBillSplits,
+  getOrderChannel,
+  isAggregatorChannel,
   isTakeawayOrder,
   roundMoney,
 } from './billing';
@@ -14,6 +17,7 @@ export interface ZReportSummary {
   openBillsCount: number;
   openBillsValue: number;
   totalPaidBills: number;
+  directBillsCount: number;
   dineInBillsCount: number;
   takeawayBillsCount: number;
   netItemSales: number;
@@ -23,9 +27,20 @@ export interface ZReportSummary {
   sgstTotal: number;
   totalGst: number;
   grandTotalCollected: number;
+  directGrandTotalCollected: number;
   cashInDrawer: number;
   upiReceived: number;
   cardReceived: number;
+  zomatoOrdersCount: number;
+  zomatoGross: number;
+  zomatoEstPayout: number;
+  swiggyOrdersCount: number;
+  swiggyGross: number;
+  swiggyEstPayout: number;
+  aggregatorOrdersCount: number;
+  aggregatorGrossTotal: number;
+  aggregatorCommissionTotal: number;
+  aggregatorNetPayoutTotal: number;
   cashExpensesTotal: number;
   upiExpensesTotal: number;
   totalExpenses: number;
@@ -41,7 +56,8 @@ export function computeZReportSummary(
   allPaidBills: Bill[],
   allAuditLogs: AuditLog[],
   liveOpenBills: Bill[],
-  allExpenses: ExpenseDoc[] = []
+  allExpenses: ExpenseDoc[] = [],
+  cafeSettings?: CafeSettings
 ): ZReportSummary {
   const todayKey = getLocalDateKey();
   const isToday = dateKey === todayKey;
@@ -83,27 +99,64 @@ export function computeZReportSummary(
   let cgstTotal = 0;
   let sgstTotal = 0;
   let grandTotalCollected = 0;
+  let directGrandTotalCollected = 0;
   let cashInDrawer = 0;
   let upiReceived = 0;
   let cardReceived = 0;
 
+  let zomatoOrdersCount = 0;
+  let zomatoGross = 0;
+  let zomatoEstPayout = 0;
+  let swiggyOrdersCount = 0;
+  let swiggyGross = 0;
+  let swiggyEstPayout = 0;
+  let aggregatorCommissionTotal = 0;
+
   for (const b of dayPaidBills) {
-    if (isTakeawayOrder(b)) {
-      takeawayBillsCount += 1;
-    } else {
-      dineInBillsCount += 1;
-    }
+    const channel = getOrderChannel(b);
+    const isAgg = isAggregatorChannel(channel);
+    const billTotal = roundMoney(b.total || 0);
+
     netItemSales += b.subtotal || 0;
     totalParcelCharges += b.parcel_charge || 0;
     totalDiscounts += b.discount_amount || 0;
-    cgstTotal += b.cgst_amount || 0;
-    sgstTotal += b.sgst_amount || 0;
-    grandTotalCollected += b.total || 0;
+    grandTotalCollected += billTotal;
 
-    const splits = getNormalizedBillSplits(b);
-    cashInDrawer += splits.cash;
-    upiReceived += splits.upi;
-    cardReceived += splits.card;
+    if (isAgg) {
+      const payout =
+        b.estimatedCommissionInr !== undefined &&
+        b.estimatedNetPayoutInr !== undefined
+          ? {
+              estimatedCommissionInr: roundMoney(b.estimatedCommissionInr),
+              estimatedNetPayoutInr: roundMoney(b.estimatedNetPayoutInr),
+            }
+          : computeAggregatorPayout(billTotal, channel, cafeSettings);
+
+      if (channel === 'ZOMATO') {
+        zomatoOrdersCount += 1;
+        zomatoGross += billTotal;
+        zomatoEstPayout += payout.estimatedNetPayoutInr;
+      } else {
+        swiggyOrdersCount += 1;
+        swiggyGross += billTotal;
+        swiggyEstPayout += payout.estimatedNetPayoutInr;
+      }
+      aggregatorCommissionTotal += payout.estimatedCommissionInr;
+    } else {
+      if (isTakeawayOrder(b)) {
+        takeawayBillsCount += 1;
+      } else {
+        dineInBillsCount += 1;
+      }
+      cgstTotal += b.cgst_amount || 0;
+      sgstTotal += b.sgst_amount || 0;
+      directGrandTotalCollected += billTotal;
+
+      const splits = getNormalizedBillSplits(b);
+      cashInDrawer += splits.cash;
+      upiReceived += splits.upi;
+      cardReceived += splits.card;
+    }
   }
 
   let voidedValue = 0;
@@ -117,12 +170,21 @@ export function computeZReportSummary(
   const roundedCashSales = roundMoney(cashInDrawer);
   const expectedNetCashInDrawer = roundMoney(roundedCashSales - cashExpensesTotal);
 
+  const roundedZomatoGross = roundMoney(zomatoGross);
+  const roundedZomatoPayout = roundMoney(zomatoEstPayout);
+  const roundedSwiggyGross = roundMoney(swiggyGross);
+  const roundedSwiggyPayout = roundMoney(swiggyEstPayout);
+  const aggregatorOrdersCount = zomatoOrdersCount + swiggyOrdersCount;
+  const aggregatorGrossTotal = roundMoney(roundedZomatoGross + roundedSwiggyGross);
+  const aggregatorNetPayoutTotal = roundMoney(roundedZomatoPayout + roundedSwiggyPayout);
+
   return {
     dateKey,
     isToday,
     openBillsCount: dayOpenBills.length,
     openBillsValue,
     totalPaidBills: dayPaidBills.length,
+    directBillsCount: dineInBillsCount + takeawayBillsCount,
     dineInBillsCount,
     takeawayBillsCount,
     netItemSales: roundMoney(netItemSales),
@@ -132,9 +194,20 @@ export function computeZReportSummary(
     sgstTotal: roundMoney(sgstTotal),
     totalGst: roundMoney(cgstTotal + sgstTotal),
     grandTotalCollected: roundMoney(grandTotalCollected),
+    directGrandTotalCollected: roundMoney(directGrandTotalCollected),
     cashInDrawer: roundedCashSales,
     upiReceived: roundMoney(upiReceived),
     cardReceived: roundMoney(cardReceived),
+    zomatoOrdersCount,
+    zomatoGross: roundedZomatoGross,
+    zomatoEstPayout: roundedZomatoPayout,
+    swiggyOrdersCount,
+    swiggyGross: roundedSwiggyGross,
+    swiggyEstPayout: roundedSwiggyPayout,
+    aggregatorOrdersCount,
+    aggregatorGrossTotal,
+    aggregatorCommissionTotal: roundMoney(aggregatorCommissionTotal),
+    aggregatorNetPayoutTotal,
     cashExpensesTotal,
     upiExpensesTotal,
     totalExpenses,
@@ -175,34 +248,51 @@ export function buildZReportWhatsAppText(
     minute: '2-digit',
   });
 
+  const channelBreakdown =
+    summary.aggregatorOrdersCount > 0
+      ? `Dine-In: ${summary.dineInBillsCount} | Takeaway: ${summary.takeawayBillsCount} | Delivery: ${summary.aggregatorOrdersCount}`
+      : `Dine-In: ${summary.dineInBillsCount} | Takeaway: ${summary.takeawayBillsCount}`;
+
   const lines: string[] = [
     `📊 *DAY-END Z-REPORT — ${settings.cafeName}*`,
     `📅 Date: ${displayDate} · Generated ${generatedTime}`,
     `━━━━━━━━━━━━━━━━━━`,
     `🧾 *Sales Summary*`,
-    `• Paid Bills: *${summary.totalPaidBills}* (Dine-In: ${summary.dineInBillsCount} | Takeaway: ${summary.takeawayBillsCount})`,
+    `• Paid Bills: *${summary.totalPaidBills}* (${channelBreakdown})`,
     `• Net Item Sales: ${formatINR(summary.netItemSales)}`,
     `• Parcel Charges: ${formatINR(summary.totalParcelCharges)}`,
     `• Discounts Given: -${formatINR(summary.totalDiscounts)}`,
-    `• GST (CGST ${formatINR(summary.cgstTotal)} + SGST ${formatINR(summary.sgstTotal)}): ${formatINR(summary.totalGst)}`,
-    `• *Grand Total Collected: ${formatINR(summary.grandTotalCollected)}*`,
+    `• Direct Cafe GST (CGST ${formatINR(summary.cgstTotal)} + SGST ${formatINR(summary.sgstTotal)}): ${formatINR(summary.totalGst)}`,
+    `• *Total Business Volume: ${formatINR(summary.grandTotalCollected)}*`,
     ``,
-    `💳 *Payment & Cash Drawer Reconciliation*`,
+    `💳 *Direct Collections & Cash Drawer*`,
     `• 💵 Cash Sales Collected: ${formatINR(summary.cashInDrawer)}`,
     `• 🧾 Less: Petty Cash Paid Out: -${formatINR(summary.cashExpensesTotal)}`,
     `• ✅ *Expected Net Cash in Drawer: ${formatINR(summary.expectedNetCashInDrawer)}*`,
     `• 📱 UPI Received: *${formatINR(summary.upiReceived)}*`,
     `• 💳 Card Received: *${formatINR(summary.cardReceived)}*`,
-    summary.upiExpensesTotal > 0
-      ? `• 📤 UPI / Other Expenses: ${formatINR(summary.upiExpensesTotal)}`
-      : '',
+  ];
+
+  if (summary.upiExpensesTotal > 0) {
+    lines.push(`• 📤 UPI / Other Expenses: ${formatINR(summary.upiExpensesTotal)}`);
+  }
+
+  if (summary.aggregatorOrdersCount > 0) {
+    lines.push(
+      ``,
+      `🛵 *Delivery Aggregator Receivables (Weekly Payout)*`,
+      `• Zomato (${summary.zomatoOrdersCount}): ${formatINR(summary.zomatoGross)} gross · Est. Payout ${formatINR(summary.zomatoEstPayout)}`,
+      `• Swiggy (${summary.swiggyOrdersCount}): ${formatINR(summary.swiggyGross)} gross · Est. Payout ${formatINR(summary.swiggyEstPayout)}`,
+      `• *Est. Net Bank Payout: ${formatINR(summary.aggregatorNetPayoutTotal)}*`,
+      `_Excluded from Cash Drawer — settled weekly to bank; GST handled u/s 9(5)._`
+    );
+  }
+
+  lines.push(
     ``,
     `🛡️ *Loss & Control Check*`,
-    `• Voided Items: ${summary.voidedItemsCount} (${formatINR(summary.voidedValue)})`,
-  ].filter((line, idx, arr) => {
-    if (line === '') return arr[idx + 1]?.startsWith('🛡️') || arr[idx + 1]?.startsWith('💳');
-    return true;
-  });
+    `• Voided Items: ${summary.voidedItemsCount} (${formatINR(summary.voidedValue)})`
+  );
 
   if (summary.openBillsCount > 0) {
     lines.push(
@@ -253,17 +343,20 @@ export function buildZReportThermalText(
     row('Total Paid Bills', String(summary.totalPaidBills)),
     row('  Dine-In Bills', String(summary.dineInBillsCount)),
     row('  Takeaway Bills', String(summary.takeawayBillsCount)),
+    summary.aggregatorOrdersCount > 0
+      ? row('  Zomato / Swiggy', `${summary.zomatoOrdersCount} / ${summary.swiggyOrdersCount}`)
+      : '',
     divider,
     row('Net Item Sales', `Rs.${summary.netItemSales.toFixed(2)}`),
     row('Parcel Charges', `Rs.${summary.totalParcelCharges.toFixed(2)}`),
     row('Discounts Given', `-Rs.${summary.totalDiscounts.toFixed(2)}`),
-    row('CGST (2.5%)', `Rs.${summary.cgstTotal.toFixed(2)}`),
-    row('SGST (2.5%)', `Rs.${summary.sgstTotal.toFixed(2)}`),
-    row('Total GST (5%)', `Rs.${summary.totalGst.toFixed(2)}`),
+    row('Direct CGST', `Rs.${summary.cgstTotal.toFixed(2)}`),
+    row('Direct SGST', `Rs.${summary.sgstTotal.toFixed(2)}`),
+    row('Total Direct GST', `Rs.${summary.totalGst.toFixed(2)}`),
     eqDivider,
-    row('GRAND TOTAL', `Rs.${summary.grandTotalCollected.toFixed(2)}`),
+    row('TOTAL VOLUME', `Rs.${summary.grandTotalCollected.toFixed(2)}`),
     eqDivider,
-    'PAYMENT & CASH RECONCILIATION',
+    'DIRECT CASH & COLLECTIONS',
     row('Cash Sales Collected', `Rs.${summary.cashInDrawer.toFixed(2)}`),
     row('Less: Petty Cash Paid Out', `-Rs.${summary.cashExpensesTotal.toFixed(2)}`),
     row('EXPECTED NET CASH', `Rs.${summary.expectedNetCashInDrawer.toFixed(2)}`),
@@ -273,6 +366,20 @@ export function buildZReportThermalText(
     summary.upiExpensesTotal > 0
       ? row('UPI Expenses Logged', `Rs.${summary.upiExpensesTotal.toFixed(2)}`)
       : '',
+  ];
+
+  if (summary.aggregatorOrdersCount > 0) {
+    lines.push(
+      divider,
+      'DELIVERY AGGREGATORS (WEEKLY)',
+      row(`Zomato (${summary.zomatoOrdersCount}) Gross`, `Rs.${summary.zomatoGross.toFixed(2)}`),
+      row(`Swiggy (${summary.swiggyOrdersCount}) Gross`, `Rs.${summary.swiggyGross.toFixed(2)}`),
+      row('Est. Net Bank Payout', `Rs.${summary.aggregatorNetPayoutTotal.toFixed(2)}`),
+      'Excluded from Cash Drawer; GST u/s 9(5)'
+    );
+  }
+
+  lines.push(
     divider,
     'LOSS & CONTROL',
     row('Voided Items', String(summary.voidedItemsCount)),
@@ -282,10 +389,10 @@ export function buildZReportThermalText(
       : '',
     eqDivider,
     center('Printed via BrewOS'),
-    '\n\n',
-  ].filter(Boolean);
+    '\n\n'
+  );
 
-  return lines.join('\n');
+  return lines.filter(Boolean).join('\n');
 }
 
 export function buildZReportRawBTUrl(

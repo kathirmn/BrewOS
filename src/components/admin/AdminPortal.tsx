@@ -4,6 +4,8 @@ import {
   Archive,
   BarChart3,
   BellRing,
+  Bike,
+  Boxes,
   Check,
   Clock,
   Droplets,
@@ -34,9 +36,16 @@ import {
   mergeBillsAtomic,
   placeOrderAtomic,
   resolveServiceRequest,
+  settleBillAtomic,
   updateCafeDoc,
 } from '../../services/db';
-import { AdminRole, Bill, CartItem, MenuItem, OrderType } from '../../types/brewos';
+import {
+  AdminRole,
+  Bill,
+  CartItem,
+  MenuItem,
+  OrderChannel,
+} from '../../types/brewos';
 import {
   playOrderChime,
   unlockOrderAudio,
@@ -45,14 +54,22 @@ import {
 import {
   buildTakeawayReadyWhatsAppUrl,
   calculateParcelCharge,
+  formatAggregatorLabel,
   formatBillNumber,
   formatINR,
   formatShortPickupBadge,
+  getBillKdsPrepStatus,
+  getOrderChannel,
+  isAggregatorChannel,
+  isAggregatorOrder,
   isOnlineTakeawayOrder,
   isTakeawayOrder,
+  resolveAggregatorConfig,
+  resolveDishChannelPrice,
   roundMoney,
   sanitizeTelHref,
 } from '../../utils/billing';
+import { getStockHealth } from '../../utils/inventoryMath';
 import {
   getEffectiveItemPricing,
   getResolvedCategories,
@@ -81,10 +98,18 @@ import {
   SettingsSubTab,
   SettingsTab,
 } from './OwnerTabs';
+import { InventoryTab } from './InventoryTab';
 import { PettyCashModal } from './PettyCashModal';
 import { ZReportModal } from './ZReportModal';
 
-type AdminTab = 'LIVE' | 'ARCHIVE' | 'MENU' | 'FLOOR_QR' | 'SETTINGS' | 'ANALYTICS';
+type AdminTab =
+  | 'LIVE'
+  | 'ARCHIVE'
+  | 'MENU'
+  | 'INVENTORY'
+  | 'FLOOR_QR'
+  | 'SETTINGS'
+  | 'ANALYTICS';
 
 function formatDwellTime(oldestCreatedAt: number, now: number): string {
   const mins = Math.max(0, Math.floor((now - oldestCreatedAt) / 60_000));
@@ -121,8 +146,19 @@ export function AdminPortal({
     pendingTakeawayBills,
     newPendingTakeawayPulse,
     serviceRequests,
+    cafeInventory,
+    cafeInventoryLoaded,
+    latestAuto86Alert,
+    dismissAuto86Alert,
     telemetry,
   } = usePortalData();
+
+  const lowStockAlertCount = useMemo(() => {
+    if (!cafeInventory?.items) return 0;
+    return Object.values(cafeInventory.items).filter(
+      (item) => getStockHealth(item) !== 'HEALTHY'
+    ).length;
+  }, [cafeInventory]);
 
   // Keep Admin tablet awake mid-shift
   useScreenWakeLock(true);
@@ -228,12 +264,14 @@ export function AdminPortal({
   const [showZReport, setShowZReport] = useState(false);
   const [showPettyCash, setShowPettyCash] = useState(false);
 
-  // Manual Counter Order POS Drawer
+  // Manual Counter, Takeaway & Aggregator Order POS Drawer
   const [showCounterPos, setShowCounterPos] = useState(false);
-  const [posOrderType, setPosOrderType] = useState<OrderType>('DINE_IN');
+  const [posChannel, setPosChannel] = useState<OrderChannel>('DINE_IN');
   const [posTableId, setPosTableId] = useState('T1');
   const [posTargetBillId, setPosTargetBillId] = useState<string>('NEW');
   const [posWaiveParcel, setPosWaiveParcel] = useState(false);
+  const [posAggOrderId, setPosAggOrderId] = useState('');
+  const [posRiderOtp, setPosRiderOtp] = useState('');
   const [posName, setPosName] = useState('');
   const [posPhone, setPosPhone] = useState('');
   const [posSearch, setPosSearch] = useState('');
@@ -241,6 +279,7 @@ export function AdminPortal({
   const [posCart, setPosCart] = useState<CartItem[]>([]);
   const [posCustomItem, setPosCustomItem] = useState<MenuItem | null>(null);
   const [submittingPos, setSubmittingPos] = useState(false);
+  const [busyAggBillId, setBusyAggBillId] = useState<string | null>(null);
 
   // Escape dismisses local Admin modals/drawers when child modals aren't handling it
   useEffect(() => {
@@ -355,7 +394,7 @@ export function AdminPortal({
   const handleSwitchToCashier = () => {
     setRole('CASHIER');
     setElevatedTempOwner(false);
-    setActiveTab('LIVE');
+    setActiveTab((prev) => (prev === 'INVENTORY' ? 'INVENTORY' : 'LIVE'));
   };
 
   const handleToggleOnlineTakeaway = async () => {
@@ -397,7 +436,41 @@ export function AdminPortal({
     }
   };
 
-  // Separate active OPEN Takeaway/Parcel bills from Dine-In table bills
+  const aggConfig = useMemo(
+    () => resolveAggregatorConfig(cafe?.settings),
+    [cafe?.settings]
+  );
+  const anyAggEnabled =
+    aggConfig.enabled && (aggConfig.zomatoEnabled || aggConfig.swiggyEnabled);
+  const isPosAgg = isAggregatorChannel(posChannel);
+
+  const handleHandedToRiderClose = async (bill: Bill) => {
+    const ch = getOrderChannel(bill);
+    if (!isAggregatorChannel(ch) || !cafe) return;
+    setBusyAggBillId(bill.bill_id);
+    try {
+      await settleBillAtomic(
+        bill,
+        ch,
+        bill.discount_type,
+        bill.discount_value,
+        null,
+        cafe.settings
+      );
+    } finally {
+      setBusyAggBillId(null);
+    }
+  };
+
+  // Separate active OPEN Aggregator (Zomato/Swiggy) and Direct Takeaway/Parcel bills from Dine-In table bills
+  const openAggregatorBills = useMemo(
+    () =>
+      openBills
+        .filter((b) => isAggregatorOrder(b))
+        .sort((a, b) => b.created_at - a.created_at),
+    [openBills]
+  );
+
   const openTakeawayBills = useMemo(
     () =>
       openBills
@@ -410,7 +483,7 @@ export function AdminPortal({
   const groupedTableCards = useMemo(() => {
     const map = new Map<string, Bill[]>();
     for (const b of openBills) {
-      if (isTakeawayOrder(b)) continue;
+      if (isTakeawayOrder(b) || isAggregatorOrder(b)) continue;
       const list = map.get(b.table_id) || [];
       list.push(b);
       map.set(b.table_id, list);
@@ -539,19 +612,68 @@ export function AdminPortal({
     });
   };
 
+  const switchPosChannel = (nextChannel: OrderChannel) => {
+    setPosChannel(nextChannel);
+    setPosTargetBillId('NEW');
+    setPosWaiveParcel(false);
+    const nowDt = new Date();
+    setPosCart((prev) =>
+      prev.map((ci) => {
+        const pricing = getEffectiveItemPricing(ci.menuItem, categoryMap, nowDt);
+        const basePrice = resolveDishChannelPrice(
+          ci.menuItem,
+          nextChannel,
+          cafe?.settings,
+          pricing.effectivePrice
+        );
+        const modDelta = ci.modifiers.reduce((s, m) => s + m.priceDelta, 0);
+        const nextUnitPrice = roundMoney(basePrice + modDelta);
+        const nextIsAgg = isAggregatorChannel(nextChannel);
+        return {
+          ...ci,
+          unitPrice: nextUnitPrice,
+          originalUnitPrice:
+            !nextIsAgg && pricing.isDiscounted ? pricing.originalPrice : undefined,
+          promoLabel:
+            !nextIsAgg && pricing.isDiscounted ? pricing.promoLabel : undefined,
+        };
+      })
+    );
+    if (nextChannel === 'DINE_IN') {
+      if (
+        posTableId === 'Takeaway' ||
+        posTableId === 'Zomato' ||
+        posTableId === 'Swiggy' ||
+        !posTableId
+      ) {
+        setPosTableId(cafe?.tables[0]?.id || 'T1');
+      }
+    } else if (nextChannel === 'TAKEAWAY') {
+      setPosTableId('Takeaway');
+    } else {
+      setPosTableId(nextChannel === 'ZOMATO' ? 'Zomato' : 'Swiggy');
+    }
+  };
+
   const quickAddPos = (item: MenuItem) => {
     const pricing = getEffectiveItemPricing(item, categoryMap, new Date());
     if (item.modifierGroups.length > 0) {
       setPosCustomItem(item);
       return;
     }
+    const channelPrice = resolveDishChannelPrice(
+      item,
+      posChannel,
+      cafe?.settings,
+      pricing.effectivePrice
+    );
     addPosItem({
-      cartKey: `${item.id}____${pricing.effectivePrice}`,
+      cartKey: `${item.id}____${channelPrice}`,
       menuItem: item,
       quantity: 1,
       modifiers: [],
-      unitPrice: pricing.effectivePrice,
-      ...(pricing.isDiscounted
+      unitPrice: channelPrice,
+      ...(!isPosAgg && pricing.isDiscounted
         ? { originalUnitPrice: pricing.originalPrice, promoLabel: pricing.promoLabel }
         : {}),
       effectiveDietary: item.dietary,
@@ -569,14 +691,42 @@ export function AdminPortal({
     );
   };
 
-  const openCounterDrawer = (mode: OrderType, presetTable?: string) => {
-    setPosOrderType(mode);
+  const openCounterDrawer = (mode: OrderChannel, presetTable?: string) => {
+    setPosChannel(mode);
     setPosTargetBillId('NEW');
     setPosWaiveParcel(false);
+    setPosAggOrderId('');
+    setPosRiderOtp('');
     if (mode === 'DINE_IN') {
       setPosTableId(presetTable || cafe?.tables[0]?.id || 'T1');
-    } else {
+    } else if (mode === 'TAKEAWAY') {
       setPosTableId('Takeaway');
+    } else {
+      setPosTableId(mode === 'ZOMATO' ? 'Zomato' : 'Swiggy');
+    }
+    if (posCart.length > 0) {
+      const nowDt = new Date();
+      setPosCart((prev) =>
+        prev.map((ci) => {
+          const pricing = getEffectiveItemPricing(ci.menuItem, categoryMap, nowDt);
+          const basePrice = resolveDishChannelPrice(
+            ci.menuItem,
+            mode,
+            cafe?.settings,
+            pricing.effectivePrice
+          );
+          const modDelta = ci.modifiers.reduce((s, m) => s + m.priceDelta, 0);
+          const nextIsAgg = isAggregatorChannel(mode);
+          return {
+            ...ci,
+            unitPrice: roundMoney(basePrice + modDelta),
+            originalUnitPrice:
+              !nextIsAgg && pricing.isDiscounted ? pricing.originalPrice : undefined,
+            promoLabel:
+              !nextIsAgg && pricing.isDiscounted ? pricing.promoLabel : undefined,
+          };
+        })
+      );
     }
     setShowCounterPos(true);
   };
@@ -596,7 +746,7 @@ export function AdminPortal({
   );
 
   const posParcelCharge = useMemo(() => {
-    if (posOrderType !== 'TAKEAWAY' || !cafe) return 0;
+    if ((posChannel !== 'TAKEAWAY' && !isPosAgg) || !cafe) return 0;
     const isWaived = posSelectedExistingBill
       ? Boolean(posSelectedExistingBill.parcel_charge_waived)
       : posWaiveParcel;
@@ -605,15 +755,18 @@ export function AdminPortal({
     }
     return calculateParcelCharge(
       posCart.map((c) => ({ quantity: c.quantity })),
-      'TAKEAWAY',
+      posChannel,
       cafe.settings,
       isWaived
     );
-  }, [posOrderType, cafe, posCart, posWaiveParcel, posSelectedExistingBill]);
+  }, [posChannel, isPosAgg, cafe, posCart, posWaiveParcel, posSelectedExistingBill]);
 
   const posTaxConfig = useMemo(
-    () => resolveTaxConfig(cafe?.settings),
-    [cafe?.settings]
+    () =>
+      isPosAgg
+        ? { taxMode: 'NONE' as const, gstRatePercent: 0 }
+        : resolveTaxConfig(cafe?.settings),
+    [cafe?.settings, isPosAgg]
   );
 
   const posTaxSummary = useMemo(
@@ -638,26 +791,47 @@ export function AdminPortal({
     if (posCart.length === 0 || !cafe) return;
     setSubmittingPos(true);
     try {
+      const resolvedTableId = isPosAgg
+        ? posChannel === 'ZOMATO'
+          ? 'Zomato'
+          : 'Swiggy'
+        : posChannel === 'TAKEAWAY'
+        ? 'Takeaway'
+        : posTableId;
       const { bill } = await placeOrderAtomic({
-        tableId: posOrderType === 'TAKEAWAY' ? 'Takeaway' : posTableId,
+        tableId: resolvedTableId,
         customerName:
           posName.trim() ||
-          (posOrderType === 'TAKEAWAY' ? '' : 'Counter Guest'),
+          (isPosAgg
+            ? posChannel === 'ZOMATO'
+              ? 'Zomato Delivery'
+              : 'Swiggy Delivery'
+            : posChannel === 'TAKEAWAY'
+            ? ''
+            : 'Counter Guest'),
         customerPhone: posPhone.replace(/\D/g, ''),
-        source: 'ADMIN_POS',
+        source: isPosAgg ? posChannel : 'ADMIN_POS',
+        channel: posChannel,
+        aggregatorOrderId: isPosAgg ? posAggOrderId.trim() || undefined : undefined,
+        riderOtp: isPosAgg ? posRiderOtp.trim() || undefined : undefined,
         cartItems: posCart,
-        existingBillId: posTargetBillId !== 'NEW' ? posTargetBillId : null,
-        orderType: posOrderType,
+        existingBillId: !isPosAgg && posTargetBillId !== 'NEW' ? posTargetBillId : null,
+        orderType: isPosAgg || posChannel === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN',
         parcelChargeWaived: posWaiveParcel,
         cafeSettings: cafe.settings,
       });
       setPosCart([]);
       setPosName('');
       setPosPhone('');
+      setPosAggOrderId('');
+      setPosRiderOtp('');
       setPosTargetBillId('NEW');
       setPosWaiveParcel(false);
       setShowCounterPos(false);
-      setSelectedBillId(bill.bill_id);
+      // Aggregator orders land directly in the Active Delivery strip for KDS & rider handoff
+      if (!isPosAgg) {
+        setSelectedBillId(bill.bill_id);
+      }
     } finally {
       setSubmittingPos(false);
     }
@@ -714,6 +888,7 @@ export function AdminPortal({
     label: string;
     icon: React.ReactNode;
     ownerOnly: boolean;
+    badgeCount?: number;
   }> = [
     {
       id: 'LIVE',
@@ -732,6 +907,13 @@ export function AdminPortal({
       label: 'Menu & Pricing',
       icon: <UtensilsCrossed className="w-4 h-4" />,
       ownerOnly: true,
+    },
+    {
+      id: 'INVENTORY',
+      label: 'Inventory',
+      icon: <Boxes className="w-4 h-4" />,
+      ownerOnly: false,
+      badgeCount: lowStockAlertCount > 0 ? lowStockAlertCount : undefined,
     },
     {
       id: 'FLOOR_QR',
@@ -842,7 +1024,20 @@ export function AdminPortal({
                   {item.icon}
                   <span>{item.label}</span>
                 </span>
-                {locked && <Lock className="w-3 h-3 opacity-60" />}
+                <span className="flex items-center gap-1.5 shrink-0">
+                  {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md font-mono text-[11px] font-bold tabular-nums leading-none ${
+                        isActive
+                          ? 'bg-amber-400 text-[#1C1613]'
+                          : 'bg-amber-100 text-[#92400E] border border-amber-300'
+                      }`}
+                    >
+                      {item.badgeCount}
+                    </span>
+                  )}
+                  {locked && <Lock className="w-3 h-3 opacity-60" />}
+                </span>
               </button>
             );
           })}
@@ -888,6 +1083,50 @@ export function AdminPortal({
 
       {/* Main Content Canvas */}
       <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-6xl w-full mx-auto">
+        {latestAuto86Alert && (
+          <div
+            role="status"
+            className="mb-4 rounded-2xl border border-amber-300 bg-[#FFFBEB] px-4 py-3 flex items-start justify-between gap-3 shadow-2xs"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" />
+              <div className="min-w-0 text-xs text-[#92400E] space-y-0.5">
+                <p className="font-bold text-[#78350F]">
+                  Auto-86 Triggered: {latestAuto86Alert.disabledMenuItemNames.join(', ')} marked Out of Stock
+                </p>
+                <p>
+                  Depleted ingredient{latestAuto86Alert.ingredientNames.length === 1 ? '' : 's'}:{' '}
+                  <span className="font-semibold">
+                    {latestAuto86Alert.ingredientNames.join(', ')}
+                  </span>
+                  . Restock in Inventory to re-enable dishes.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {activeTab !== 'INVENTORY' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('INVENTORY');
+                    dismissAuto86Alert();
+                  }}
+                  className="min-h-[36px] px-2.5 rounded-lg bg-[#92400E] text-white text-xs font-bold whitespace-nowrap"
+                >
+                  Restock
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={dismissAuto86Alert}
+                aria-label="Dismiss Auto-86 alert"
+                className="min-h-[36px] min-w-[36px] rounded-lg hover:bg-amber-200/60 text-[#78350F] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
         {activeTab === 'LIVE' && (
           <div className="space-y-6">
             {/* Top Action Bar */}
@@ -940,6 +1179,18 @@ export function AdminPortal({
                   <FileSpreadsheet className="w-4 h-4 text-brand-accent" />
                   <span>Day-End Z-Report</span>
                 </button>
+                {anyAggEnabled && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openCounterDrawer(aggConfig.zomatoEnabled ? 'ZOMATO' : 'SWIGGY')
+                    }
+                    className="min-h-[46px] px-3.5 rounded-xl bg-[#E23744] hover:bg-[#C81E2B] text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap shrink-0"
+                  >
+                    <Bike className="w-4 h-4 shrink-0" />
+                    <span>+ Zomato / Swiggy</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => openCounterDrawer('TAKEAWAY')}
@@ -1228,6 +1479,132 @@ export function AdminPortal({
               </section>
             )}
 
+            {/* Active Delivery Orders Strip (Zomato / Swiggy) */}
+            {openAggregatorBills.length > 0 && (
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[#1C1613] flex items-center gap-2">
+                    <Bike className="w-4 h-4 text-[#E23744]" />
+                    <span>
+                      Active Delivery Orders (Zomato / Swiggy) ({openAggregatorBills.length})
+                    </span>
+                  </h3>
+                  {anyAggEnabled && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openCounterDrawer(aggConfig.zomatoEnabled ? 'ZOMATO' : 'SWIGGY')
+                      }
+                      className="min-h-[44px] px-2 text-xs font-bold text-[#E23744] hover:underline whitespace-nowrap"
+                    >
+                      + Punch Delivery Order
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {openAggregatorBills.map((bill) => {
+                    const ch = getOrderChannel(bill);
+                    const isZomato = ch === 'ZOMATO';
+                    const itemCount = bill.items
+                      .filter((i) => !i.voided)
+                      .reduce((s, i) => s + i.quantity, 0);
+                    const kdsStatus = getBillKdsPrepStatus(bill);
+                    const isBusy = busyAggBillId === bill.bill_id;
+                    return (
+                      <div
+                        key={bill.bill_id}
+                        className="bg-white rounded-2xl border border-[#E7E2D8] hover:border-[#D4C7B8] p-4 flex flex-col justify-between gap-3 transition-colors"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBillId(bill.bill_id)}
+                          className="text-left flex items-start justify-between gap-3 w-full"
+                        >
+                          <div className="min-w-0 space-y-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-white font-mono text-xs font-bold whitespace-nowrap ${
+                                  isZomato ? 'bg-[#E23744]' : 'bg-[#FC8019]'
+                                }`}
+                              >
+                                <Bike className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {formatAggregatorLabel(
+                                    isZomato ? 'ZOMATO' : 'SWIGGY',
+                                    bill.aggregatorOrderId,
+                                    formatBillNumber(bill)
+                                  )}
+                                </span>
+                              </span>
+                              <span className="text-xs text-[#6E6359] font-mono tabular-nums whitespace-nowrap">
+                                {formatBillNumber(bill)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold border whitespace-nowrap ${
+                                  kdsStatus.state === 'READY'
+                                    ? 'bg-[#ECFDF5] border-emerald-300 text-[#15803D]'
+                                    : kdsStatus.state === 'PREPARING'
+                                    ? 'bg-[#FFFBEB] border-amber-300 text-[#B45309]'
+                                    : 'bg-[#F7F5F0] border-[#E2DACD] text-[#6E6359]'
+                                }`}
+                              >
+                                {kdsStatus.label}
+                              </span>
+                              {bill.riderOtp && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#1C1613] text-white font-mono text-[11px] font-bold tabular-nums whitespace-nowrap">
+                                  OTP {bill.riderOtp}
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-sm font-bold text-[#1C1613] truncate">
+                              {bill.customer_name}
+                            </p>
+                            <p className="text-xs text-[#6E6359] tabular-nums">
+                              {itemCount} {itemCount === 1 ? 'item' : 'items'}
+                              {(bill.parcel_charge || 0) > 0
+                                ? ` · Pack ${formatINR(bill.parcel_charge || 0)}`
+                                : ''}
+                              {' · '}Sec 9(5)
+                            </p>
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <span className="block font-mono text-base font-bold text-[#1C1613] tabular-nums">
+                              {formatINR(bill.total)}
+                            </span>
+                            <span className="text-xs font-semibold text-[#6E6359]">
+                              Details →
+                            </span>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleHandedToRiderClose(bill)}
+                          className={`w-full min-h-[44px] px-3 rounded-xl text-white text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors ${
+                            kdsStatus.state === 'READY'
+                              ? 'bg-[#15803D] hover:bg-[#166534]'
+                              : 'bg-[#1C1613] hover:bg-[#322721]'
+                          }`}
+                        >
+                          <Check className="w-4 h-4 shrink-0" />
+                          <span>
+                            {isBusy ? 'Closing...' : 'Handed to Rider & Close'}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             {/* Unified Color-Coded Visual Floor Grid */}
             <section className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1358,6 +1735,15 @@ export function AdminPortal({
 
         {activeTab === 'ARCHIVE' && role === 'OWNER' && <BillArchiveTab cafe={cafe} />}
         {activeTab === 'MENU' && role === 'OWNER' && <MenuManagerTab cafe={cafe} />}
+        {activeTab === 'INVENTORY' && (
+          <InventoryTab
+            cafe={cafe}
+            inventory={cafeInventory}
+            inventoryLoaded={cafeInventoryLoaded}
+            role={role}
+            onRequestOwnerAccess={() => requestOwnerAccess()}
+          />
+        )}
         {activeTab === 'FLOOR_QR' && role === 'OWNER' && <FloorAndQrTab cafe={cafe} />}
         {activeTab === 'SETTINGS' && role === 'OWNER' && (
           <SettingsTab
@@ -1650,45 +2036,63 @@ export function AdminPortal({
               {/* Left Menu Picker */}
               <div className="lg:col-span-7 flex flex-col overflow-hidden border-b lg:border-b-0 lg:border-r border-[#EAE4D9]">
                 <div className="p-4 space-y-3 border-b border-[#EAE4D9] bg-[#FAF8F4]">
-                  {/* Segmented Dine-In | Takeaway / Parcel Toggle */}
-                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#EAE4D9]">
+                  {/* Channel Selector: Dine-In | Takeaway | Zomato | Swiggy */}
+                  <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-[#EAE4D9]">
                     <button
                       type="button"
-                      onClick={() => {
-                        setPosOrderType('DINE_IN');
-                        setPosTargetBillId('NEW');
-                        if (posTableId === 'Takeaway') {
-                          setPosTableId(cafe.tables[0]?.id || 'T1');
-                        }
-                      }}
-                      className={`min-h-[44px] rounded-lg text-xs font-bold transition-colors ${
-                        posOrderType === 'DINE_IN'
+                      onClick={() => switchPosChannel('DINE_IN')}
+                      className={`flex-1 min-w-[92px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+                        posChannel === 'DINE_IN'
                           ? 'bg-white text-[#1C1613] shadow-xs'
                           : 'text-[#6E6359] hover:text-[#1C1613]'
                       }`}
                     >
-                      Dine-In Table
+                      Dine-In
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setPosOrderType('TAKEAWAY');
-                        setPosTableId('Takeaway');
-                        setPosTargetBillId('NEW');
-                      }}
-                      className={`min-h-[44px] rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
-                        posOrderType === 'TAKEAWAY'
+                      onClick={() => switchPosChannel('TAKEAWAY')}
+                      className={`flex-1 min-w-[92px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                        posChannel === 'TAKEAWAY'
                           ? 'bg-[#6D28D9] text-white shadow-xs'
                           : 'text-[#6E6359] hover:text-[#1C1613]'
                       }`}
                     >
-                      <Package className="w-3.5 h-3.5" />
-                      <span>Takeaway / Parcel</span>
+                      <Package className="w-3.5 h-3.5 shrink-0" />
+                      <span>Takeaway</span>
                     </button>
+                    {aggConfig.enabled && aggConfig.zomatoEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => switchPosChannel('ZOMATO')}
+                        className={`flex-1 min-w-[92px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                          posChannel === 'ZOMATO'
+                            ? 'bg-[#E23744] text-white shadow-xs'
+                            : 'text-[#6E6359] hover:text-[#1C1613]'
+                        }`}
+                      >
+                        <Bike className="w-3.5 h-3.5 shrink-0" />
+                        <span>Zomato</span>
+                      </button>
+                    )}
+                    {aggConfig.enabled && aggConfig.swiggyEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => switchPosChannel('SWIGGY')}
+                        className={`flex-1 min-w-[92px] min-h-[44px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                          posChannel === 'SWIGGY'
+                            ? 'bg-[#FC8019] text-white shadow-xs'
+                            : 'text-[#6E6359] hover:text-[#1C1613]'
+                        }`}
+                      >
+                        <Bike className="w-3.5 h-3.5 shrink-0" />
+                        <span>Swiggy</span>
+                      </button>
+                    )}
                   </div>
 
-                  {/* Table Selector (Dine-In only) OR Existing Takeaway Add-On Selector */}
-                  {posOrderType === 'DINE_IN' ? (
+                  {/* Table Selector (Dine-In) OR Existing Takeaway Selector OR Aggregator Fields */}
+                  {posChannel === 'DINE_IN' ? (
                     <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                       {cafe.tables.map((t) => (
                         <button
@@ -1708,7 +2112,7 @@ export function AdminPortal({
                         </button>
                       ))}
                     </div>
-                  ) : (
+                  ) : posChannel === 'TAKEAWAY' ? (
                     <div className="space-y-1.5">
                       <p className="text-xs font-semibold text-[#6E6359]">
                         Takeaway Token Destination:
@@ -1741,16 +2145,51 @@ export function AdminPortal({
                         ))}
                       </div>
                     </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          maxLength={12}
+                          value={posAggOrderId}
+                          onChange={(e) => setPosAggOrderId(e.target.value)}
+                          placeholder={
+                            posChannel === 'ZOMATO'
+                              ? 'Zomato Order ID (Opt · Auto ZOM-01)'
+                              : 'Swiggy Order ID (Opt · Auto SWG-01)'
+                          }
+                          className="min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-xs"
+                        />
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={posRiderOtp}
+                          onChange={(e) =>
+                            setPosRiderOtp(e.target.value.replace(/\D/g, '').slice(0, 6))
+                          }
+                          placeholder="Rider Pickup OTP (Opt)"
+                          className="min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] font-mono text-xs"
+                        />
+                      </div>
+                      <input
+                        type="text"
+                        value={posName}
+                        onChange={(e) => setPosName(e.target.value)}
+                        placeholder="Customer Name / Delivery Note (Optional)"
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-white border border-[#E2DACD] text-xs"
+                      />
+                    </div>
                   )}
 
-                  {posTargetBillId === 'NEW' && (
+                  {!isPosAgg && posTargetBillId === 'NEW' && (
                     <div className="grid grid-cols-2 gap-2">
                       <input
                         type="text"
                         value={posName}
                         onChange={(e) => setPosName(e.target.value)}
                         placeholder={
-                          posOrderType === 'TAKEAWAY'
+                          posChannel === 'TAKEAWAY'
                             ? 'Guest Name (Optional · Auto Token)'
                             : 'Guest Name (Counter Guest)'
                         }
@@ -1799,6 +2238,12 @@ export function AdminPortal({
                     const nowPos = new Date();
                     return posFilteredItems.map((item) => {
                       const pricing = getEffectiveItemPricing(item, categoryMap, nowPos);
+                      const channelPrice = resolveDishChannelPrice(
+                        item,
+                        posChannel,
+                        cafe.settings,
+                        pricing.effectivePrice
+                      );
                       return (
                         <button
                           key={item.id}
@@ -1814,16 +2259,16 @@ export function AdminPortal({
                           </div>
                           <div className="mt-2 space-y-0.5">
                             <div className="flex items-baseline gap-1.5 font-mono text-xs tabular-nums">
-                              {pricing.isDiscounted && (
+                              {!isPosAgg && pricing.isDiscounted && (
                                 <span className="line-through text-[#8C8277] text-xs">
                                   {formatINR(pricing.originalPrice)}
                                 </span>
                               )}
                               <span className="font-bold text-[#9A4D1A]">
-                                {formatINR(pricing.effectivePrice)}
+                                {formatINR(channelPrice)}
                               </span>
                             </div>
-                            {pricing.isDiscounted && (
+                            {!isPosAgg && pricing.isDiscounted && (
                               <span className="block text-xs font-bold text-[#15803D] truncate">
                                 Happy Hour -{pricing.discountPercent}%
                               </span>
@@ -1910,14 +2355,16 @@ export function AdminPortal({
                 </div>
 
                 <div className="p-4 border-t border-[#EAE4D9] space-y-2.5 bg-[#FAF8F4]">
-                  {posOrderType === 'TAKEAWAY' && (
+                  {(posChannel === 'TAKEAWAY' || isPosAgg) && (
                     <div className="rounded-xl border border-[#DDD6FE] bg-[#F5F3FF] px-3 py-2 flex items-center justify-between gap-2 text-xs">
                       <div>
                         <span className="font-semibold text-[#1C1613]">
                           Parcel Packaging Charge
                         </span>
                         <span className="block text-xs text-[#6E6359] font-mono tabular-nums">
-                          {posSelectedExistingBill?.parcel_charge_waived || posWaiveParcel
+                          {isPosAgg && !aggConfig.applyParcelCharge
+                            ? 'Disabled for Aggregators'
+                            : posSelectedExistingBill?.parcel_charge_waived || posWaiveParcel
                             ? 'Waived (₹0)'
                             : cafe.settings.parcelChargeMode === 'NONE'
                             ? 'Disabled in Settings'
@@ -1930,8 +2377,9 @@ export function AdminPortal({
                         <span className="font-mono font-bold text-[#6D28D9] tabular-nums">
                           {formatINR(posParcelCharge)}
                         </span>
-                        {posTargetBillId === 'NEW' &&
-                          cafe.settings.parcelChargeMode !== 'NONE' && (
+                        {(isPosAgg || posTargetBillId === 'NEW') &&
+                          cafe.settings.parcelChargeMode !== 'NONE' &&
+                          (!isPosAgg || aggConfig.applyParcelCharge) && (
                             <button
                               type="button"
                               onClick={() => setPosWaiveParcel((w) => !w)}
@@ -1948,9 +2396,17 @@ export function AdminPortal({
                     </div>
                   )}
 
+                  {isPosAgg && (
+                    <p className="rounded-lg border border-amber-300 bg-[#FFFBEB] px-2.5 py-1.5 text-[11px] font-medium text-[#92400E]">
+                      GST paid by Aggregator u/s 9(5) — ₹0 direct cafe GST
+                    </p>
+                  )}
+
                   <div className="flex justify-between text-sm font-bold text-[#1C1613]">
                     <span>
-                      {posTaxConfig.taxMode === 'NONE'
+                      {isPosAgg
+                        ? 'Gross Order Total'
+                        : posTaxConfig.taxMode === 'NONE'
                         ? 'Est. Total'
                         : posTaxConfig.taxMode === 'INCLUSIVE'
                         ? `Est. Total (incl. ${posTaxConfig.gstRatePercent}% GST)`
@@ -1963,14 +2419,22 @@ export function AdminPortal({
                     disabled={posCart.length === 0 || submittingPos}
                     onClick={handleSubmitCounterPos}
                     className={`w-full min-h-[50px] rounded-xl disabled:opacity-40 text-white font-bold text-sm ${
-                      posOrderType === 'TAKEAWAY'
+                      posChannel === 'ZOMATO'
+                        ? 'bg-[#E23744] hover:bg-[#C81E2B]'
+                        : posChannel === 'SWIGGY'
+                        ? 'bg-[#FC8019] hover:bg-[#E06B08]'
+                        : posChannel === 'TAKEAWAY'
                         ? 'bg-[#6D28D9] hover:bg-[#5B21B6]'
                         : 'bg-[#1C1613] hover:bg-[#322721]'
                     }`}
                   >
                     {submittingPos
                       ? 'Dispatching...'
-                      : posOrderType === 'TAKEAWAY'
+                      : posChannel === 'ZOMATO'
+                      ? 'Punch Zomato Order & Send KOT'
+                      : posChannel === 'SWIGGY'
+                      ? 'Punch Swiggy Order & Send KOT'
+                      : posChannel === 'TAKEAWAY'
                       ? posTargetBillId !== 'NEW'
                         ? 'Add Items to Parcel & Send KOT'
                         : 'Generate Parcel Token & Send KOT'
@@ -2001,11 +2465,17 @@ export function AdminPortal({
 
       {posCustomItem && (() => {
         const pricing = getEffectiveItemPricing(posCustomItem, categoryMap, new Date());
+        const channelBasePrice = resolveDishChannelPrice(
+          posCustomItem,
+          posChannel,
+          cafe.settings,
+          pricing.effectivePrice
+        );
         return (
           <ItemCustomizerSheet
             item={posCustomItem}
-            effectiveBasePrice={pricing.effectivePrice}
-            promoLabel={pricing.promoLabel}
+            effectiveBasePrice={channelBasePrice}
+            promoLabel={isPosAgg ? undefined : pricing.promoLabel}
             onClose={() => setPosCustomItem(null)}
             onConfirm={addPosItem}
           />
